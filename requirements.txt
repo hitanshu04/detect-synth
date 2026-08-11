@@ -1,26 +1,37 @@
 # ═══════════════════════════════════════════════════════════
 # Detect-Synth — Python Dependencies
 # ═══════════════════════════════════════════════════════════
-# Install: pip install -r requirements.txt
-# Python:  >= 3.10
+# Install:  pip install -r requirements.txt
+# Python:   3.10 (Docker/deploy target); validated locally on 3.9.6
+#
+# Versions are pinned EXACTLY to the known-good environment for
+# reproducibility. Do not float these without re-running the smoke
+# test (import + one inference with `-W error::UserWarning`).
 # ═══════════════════════════════════════════════════════════
 
-# ─── Core ML Framework ───
-torch>=2.0.0
-torchaudio>=2.0.0
-torchvision>=0.15.0
-
-# ─── Web Server ───
-fastapi>=0.100.0
-uvicorn[standard]>=0.23.0
-websockets>=11.0
-
-# ─── Audio Processing ───
-soundfile>=0.12.0              # FLAC/WAV file I/O backend for torchaudio
+# ─── Core ML Framework (ABI-locked as a set) ───
+# torch 2.2.2 wheels are compiled against the NumPy 1.x C-ABI.
+torch==2.2.2
+torchaudio==2.2.2
+torchvision==0.17.2
 
 # ─── Scientific Computing ───
-numpy>=1.24.0
+# HARD CONSTRAINT: must stay < 2.0. NumPy 2.x breaks the torch 2.2.2
+# C-ABI and crashes at `import torch` ("module compiled using NumPy 1.x
+# cannot be run in NumPy 2.0.2"). This was the #1 environment bug.
+numpy==1.26.4
+
+# ─── Web Server ───
+fastapi==0.128.8
+uvicorn[standard]==0.39.0
+websockets==15.0.1
+python-multipart==0.0.20      # REQUIRED by POST /api/v1/analyze (UploadFile);
+                              # previously missing → clean builds crashed on first upload.
+python-dotenv==1.2.1          # env-overridable Config (used from Phase 1 onward)
+
+# ─── Audio I/O ───
+soundfile==0.13.1             # FLAC/WAV backend for torchaudio
 
 # ─── Visualization (Grad-CAM heatmap rendering) ───
-matplotlib>=3.7.0
-Pillow>=9.5.0
+matplotlib==3.9.4
+Pillow==11.3.0
