@@ -49,11 +49,11 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 import torchaudio
-import torchaudio.functional as F_audio
 
 from backend.config import Config
 from backend.features import TelephonyFeatureFusionEngine
 from backend.model import DetectSynthNet
+from backend.audio import preprocess_chunk, augment_chunk
 
 # ─── Logging Setup ────────────────────────────────────────────────
 logging.basicConfig(
@@ -71,50 +71,50 @@ logger = logging.getLogger("detect-synth-train")
 
 class TelephonyAugmentor:
     """
-    On-the-fly audio degradation pipeline simulating real-world telephony
-    channel conditions for training robustness.
+    On-the-fly, TRAIN-ONLY stochastic augmentation prefix.
 
-    Standard deepfake detectors fail on telephony audio because they
-    train on pristine wideband recordings. This augmentor forces the
-    model to learn discriminative features that SURVIVE telephony
-    compression, making it robust in production.
+    Standard deepfake detectors fail on telephony audio because they train on
+    pristine wideband recordings. Training on degraded audio forces the model
+    to learn features that SURVIVE a phone channel.
 
-    Augmentation stages (applied sequentially):
-        1. Resample to 8kHz (if source is higher, e.g., ASVspoof at 16kHz)
-        2. G.711 μ-law codec simulation (introduces quantization noise)
-        3. Stochastic packet dropout (zeros out 10-50ms slices)
-        4. Additive white noise (20-40dB SNR)
-        5. Random gain variation (±6dB amplitude scaling)
+    This class holds ONLY the stochastic regularizers. The deterministic
+    telephony transform (μ-law → rms → pre-emphasis) is NOT here — it lives in
+    `backend.audio.preprocess_chunk`, which the dataset applies AFTER this, so
+    it is byte-identical to what the live and file serving paths do. Keeping
+    the split clean is what prevents train/serve skew (see DECISION.md D1.1).
 
-    All operations are performed in PyTorch tensor space on the target
-    device for GPU-accelerated augmentation when available.
+    Stages applied here (in order):
+        1. Resample to 8kHz (if source is higher, e.g. ASVspoof at 16kHz)
+        2. Stochastic packet dropout (zeros out 10-50ms slices)   [augment_chunk]
+        3. Additive white noise (20-40dB SNR)                     [augment_chunk]
+
+    Deliberately NOT here:
+        - μ-law codec  → deterministic; lives in preprocess_chunk (shared).
+        - gain jitter  → nullified by preprocess_chunk's rms normalization.
 
     Args:
         config:          Configuration object with audio parameters.
         source_rate:     Original sample rate of the dataset audio.
-        enable_mulaw:    Enable G.711 μ-law codec simulation.
         enable_dropout:  Enable stochastic packet dropout.
         enable_noise:    Enable additive noise injection.
-        enable_gain:     Enable random gain variation.
     """
 
     def __init__(
         self,
         config: Config,
         source_rate: int = 16000,
-        enable_mulaw: bool = True,
         enable_dropout: bool = True,
         enable_noise: bool = True,
-        enable_gain: bool = True,
     ) -> None:
         self.config = config
         self.source_rate = source_rate
         self.target_rate = config.SAMPLE_RATE  # 8000
 
-        self.enable_mulaw = enable_mulaw
+        # Only the stochastic regularizers are toggled here. μ-law lives in
+        # the deterministic preprocess_chunk (shared with serving); gain jitter
+        # was removed (nullified by downstream rms). See DECISION.md D1.1.
         self.enable_dropout = enable_dropout
         self.enable_noise = enable_noise
-        self.enable_gain = enable_gain
 
         # Resampler: 16kHz → 8kHz (if needed)
         if self.source_rate != self.target_rate:
@@ -125,138 +125,46 @@ class TelephonyAugmentor:
         else:
             self.resampler = None
 
-        # μ-law quantization channels (G.711 standard: 256 levels = 8-bit)
-        self._mulaw_channels: int = 256
-
-        # Packet dropout parameters
-        self._dropout_min_ms: int = 10    # Minimum dropout duration
-        self._dropout_max_ms: int = 50    # Maximum dropout duration
-        self._dropout_max_count: int = 3  # Maximum dropouts per chunk
-
-        # SNR range for noise injection (dB)
-        self._snr_min_db: float = 20.0
-        self._snr_max_db: float = 40.0
-
-        # Gain variation range (dB)
-        self._gain_min_db: float = -6.0
-        self._gain_max_db: float = 6.0
-
-    def _apply_mulaw(self, waveform: torch.Tensor) -> torch.Tensor:
-        """
-        Simulate G.711 μ-law codec quantization.
-
-        The signal is compressed to 256 quantization levels (8-bit)
-        and immediately decompressed, introducing quantization noise
-        that mimics real PSTN telephony compression.
-        """
-        encoded = F_audio.mu_law_encoding(waveform, self._mulaw_channels)
-        decoded = F_audio.mu_law_decoding(encoded, self._mulaw_channels)
-        return decoded
-
-    def _apply_packet_dropout(self, waveform: torch.Tensor) -> torch.Tensor:
-        """
-        Simulate network packet loss by zeroing contiguous frame slices.
-
-        In real VoIP/PSTN, packet loss causes 10-50ms audio gaps.
-        This augmentation forces the model to be robust to missing
-        temporal segments.
-        """
-        n_samples = waveform.shape[-1]
-        n_dropouts = torch.randint(0, self._dropout_max_count + 1, (1,)).item()
-
-        for _ in range(n_dropouts):
-            # Random dropout duration: 10-50ms → 80-400 samples at 8kHz
-            drop_samples = torch.randint(
-                self._dropout_min_ms * self.target_rate // 1000,
-                self._dropout_max_ms * self.target_rate // 1000 + 1,
-                (1,),
-            ).item()
-
-            # Random start position
-            max_start = max(0, n_samples - drop_samples)
-            if max_start > 0:
-                start = torch.randint(0, max_start, (1,)).item()
-                waveform[..., start : start + drop_samples] = 0.0
-
-        return waveform
-
-    def _apply_noise(self, waveform: torch.Tensor) -> torch.Tensor:
-        """
-        Add white Gaussian noise at a random SNR between 20-40dB.
-
-        Lower SNR = more noise. Real telephony lines typically have
-        25-35dB SNR depending on carrier quality and distance.
-        """
-        # Random SNR in the specified range
-        snr_db = (
-            torch.rand(1).item() * (self._snr_max_db - self._snr_min_db)
-            + self._snr_min_db
-        )
-
-        # Compute signal power
-        signal_power = torch.mean(waveform ** 2)
-        if signal_power < 1e-10:
-            return waveform  # Don't add noise to silence
-
-        # Compute noise power for desired SNR
-        snr_linear = 10 ** (snr_db / 10)
-        noise_power = signal_power / snr_linear
-
-        # Generate and scale noise
-        noise = torch.randn_like(waveform) * torch.sqrt(noise_power)
-        return waveform + noise
-
-    def _apply_gain(self, waveform: torch.Tensor) -> torch.Tensor:
-        """
-        Apply random gain variation to simulate different microphone
-        sensitivities and carrier compression levels.
-        """
-        gain_db = (
-            torch.rand(1).item() * (self._gain_max_db - self._gain_min_db)
-            + self._gain_min_db
-        )
-        gain_linear = 10 ** (gain_db / 20)
-        return waveform * gain_linear
-
     def __call__(self, waveform: torch.Tensor) -> torch.Tensor:
         """
-        Apply the full telephony augmentation pipeline.
+        Resample to 8kHz and apply TRAIN-ONLY stochastic augmentation.
+
+        This is the augmentation PREFIX only. The deterministic telephony
+        transform (μ-law → rms → pre-emphasis) is applied afterwards by
+        `preprocess_chunk` in the dataset, so it is IDENTICAL to what the
+        live and file serving paths do. Keeping μ-law out of here avoids
+        double-encoding, and gain jitter is dropped entirely because the
+        downstream rms normalization erases absolute scale (it was dead).
 
         Args:
-            waveform: Audio tensor of shape [1, num_samples] or [num_samples].
-                      Should be float32 in range [-1.0, 1.0].
+            waveform: Audio tensor [1, N] or [N], float32 in [-1, 1].
 
         Returns:
-            Augmented waveform tensor, resampled to 8kHz.
+            Resampled + augmented waveform [N] (NOT yet preprocessed).
         """
         # Ensure 2D: [1, N]
         if waveform.dim() == 1:
             waveform = waveform.unsqueeze(0)
 
-        # Step 1: Resample to 8kHz
+        # Step 1: Resample to 8kHz (deterministic, needed before chunking)
         if self.resampler is not None:
             waveform = self.resampler(waveform)
 
-        # Step 2: G.711 μ-law codec simulation
-        if self.enable_mulaw:
-            waveform = self._apply_mulaw(waveform)
+        waveform = waveform.squeeze(0)  # → [N]
 
-        # Step 3: Packet dropout
-        if self.enable_dropout:
-            waveform = self._apply_packet_dropout(waveform)
+        # Step 2: Stochastic augmentation (packet dropout + additive noise).
+        # Shared implementation in backend/audio.py — the SAME regularizers,
+        # defined once. μ-law / rms / pre-emphasis are NOT here (they belong
+        # to the deterministic preprocess_chunk tail).
+        if self.enable_dropout or self.enable_noise:
+            waveform = augment_chunk(
+                waveform,
+                self.config,
+                enable_dropout=self.enable_dropout,
+                enable_noise=self.enable_noise,
+            )
 
-        # Step 4: Additive noise
-        if self.enable_noise:
-            waveform = self._apply_noise(waveform)
-
-        # Step 5: Gain variation
-        if self.enable_gain:
-            waveform = self._apply_gain(waveform)
-
-        # Clamp to valid range to prevent saturation artifacts
-        waveform = torch.clamp(waveform, -1.0, 1.0)
-
-        return waveform.squeeze(0)  # Return [N]
+        return waveform  # [N]
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -361,10 +269,13 @@ class ASVspoofDataset(Dataset):
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, int]:
         """
-        Load audio, apply augmentation, extract random 500ms chunk.
+        Load audio → resample → (train-only augment) → random 500ms chunk →
+        canonical preprocess. The final `preprocess_chunk` is the SAME
+        deterministic transform the live and file serving paths apply, so the
+        model trains and serves on one distribution (no train/serve skew).
 
         Returns:
-            Tuple of (waveform_chunk [4000], label [0 or 1]).
+            Tuple of (preprocessed chunk [4000], label [0 or 1]).
         """
         utterance_id, label = self.samples[idx]
         audio_path = self.audio_dir / f"{utterance_id}.flac"
@@ -377,11 +288,11 @@ class ASVspoofDataset(Dataset):
         if waveform.shape[0] > 1:
             waveform = waveform.mean(dim=0, keepdim=True)
 
-        # Apply telephony augmentation (includes resampling to 8kHz)
+        # Resample + TRAIN-ONLY stochastic augmentation (dropout + noise).
         if self.augmentor is not None:
             waveform = self.augmentor(waveform)
         else:
-            # Manual resample if no augmentor
+            # No augmentor: resample only (deterministic), used for eval/dev.
             if sample_rate != self.config.SAMPLE_RATE:
                 resampler = torchaudio.transforms.Resample(
                     sample_rate, self.config.SAMPLE_RATE
@@ -405,6 +316,9 @@ class ASVspoofDataset(Dataset):
         else:
             # Pad with zeros if audio is shorter than 500ms
             chunk = F.pad(waveform, (0, chunk_samples - n_samples))
+
+        # ─── Canonical deterministic preprocessing (shared with serving) ──
+        chunk = preprocess_chunk(chunk, self.config)
 
         return chunk, label
 
@@ -828,8 +742,8 @@ Examples:
     parser.add_argument(
         "--output",
         type=str,
-        default="weights/detect_synth_int8.pth",
-        help="Output path for quantized model (default: weights/detect_synth_int8.pth).",
+        default="weights/detect_synth.pth",
+        help="Output path for FP32 model (default: weights/detect_synth.pth).",
     )
     parser.add_argument(
         "--resume",
@@ -1024,12 +938,22 @@ Examples:
         model.load_state_dict(best_model_state)
         logger.info(f"Restored best model (EER: {best_eer:.2f}%)")
 
-    # ─── Export INT8 Quantized Model ──────────────────────────────
+    # ─── Save FP32 Weights (primary checkpoint) ─────────────────────
+    fp32_path = Path(args.output)
+    fp32_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(model.state_dict(), fp32_path)
+    logger.info(f"FP32 model saved: {fp32_path}")
+
+    # ─── Export INT8 Quantized Model (optional production) ────────
     logger.info("")
     logger.info("-" * 65)
-    logger.info("Exporting INT8 quantized model...")
+    logger.info("Exporting INT8 quantized model (optional)...")
 
-    output_path = export_int8_quantized(model, args.output, config)
+    int8_path = str(fp32_path).replace(".pth", "_int8.pth")
+    try:
+        export_int8_quantized(model, int8_path, config)
+    except Exception as e:
+        logger.warning(f"INT8 export failed ({e}). FP32 model is still saved.")
 
     # ─── Final Summary ────────────────────────────────────────────
     logger.info("")
@@ -1037,7 +961,7 @@ Examples:
     logger.info("  TRAINING COMPLETE")
     logger.info("=" * 65)
     logger.info(f"  Best EER:       {best_eer:.2f}%")
-    logger.info(f"  Model saved:    {output_path}")
+    logger.info(f"  FP32 model:     {fp32_path}")
     logger.info(f"  Device used:    {device}")
     logger.info(f"  Parameters:     {model.count_parameters():,}")
     logger.info("=" * 65)

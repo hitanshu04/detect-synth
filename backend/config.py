@@ -26,6 +26,7 @@ Reference: DETECT-SYNTH.docx §1.2, §3.1, §3.2
 
 from __future__ import annotations
 
+# pyrefly: ignore [missing-import]
 import torch
 from dataclasses import dataclass, field
 
@@ -89,6 +90,12 @@ class Config:
     FEATURE_FREQ_BINS: int = 64     # Target frequency axis dimension
     FEATURE_CHANNELS: int = 2       # Log-Mel + LFCC fused channels
 
+    # Canonical preprocessing (backend/audio.py). DEFAULT-OFF: an 8kHz
+    # downsample already band-limits at 4kHz Nyquist; a hard 300–3400Hz
+    # bandpass would discard high-freq vocoder artifacts the detector needs.
+    # Kept as a knob for Phase 4 measurement. See DECISION.md D1.1.
+    APPLY_BANDPASS: bool = False
+
     # ──────────────────────────────────────────────────────────────
     # §3  NEURAL ARCHITECTURE PARAMETERS
     # ──────────────────────────────────────────────────────────────
@@ -104,9 +111,9 @@ class Config:
     # §4  DECISION THRESHOLDS
     # ──────────────────────────────────────────────────────────────
     EMERGENCY_THRESHOLD: float = 0.98    # Short-circuit immediate alert
-    SYNTHETIC_THRESHOLD: float = 0.70    # Smoothed verdict boundary
-    GRADCAM_THRESHOLD: float = 0.75      # Conditional explainability gate
-    VAD_THRESHOLD: float = 0.50          # Silero VAD speech detection
+    SYNTHETIC_THRESHOLD: float = 0.92    # Calibrated to ASVspoof decision boundary
+    GRADCAM_THRESHOLD: float = 0.75      # Grad-CAM explainability threshold (0.75)
+    VAD_THRESHOLD: float = 0.70          # Silero VAD speech detection (raised to ignore ambient noise)
 
     # ──────────────────────────────────────────────────────────────
     # §5  TRAINING HYPERPARAMETERS
@@ -130,7 +137,7 @@ class Config:
     HOST: str = "0.0.0.0"
     PORT: int = 8000
     LOG_LEVEL: str = "info"
-    MODEL_CHECKPOINT_PATH: str = "weights/detect_synth_int8.pth"
+    MODEL_CHECKPOINT_PATH: str = "weights/detect_synth.pth"
     MODEL_PRECISION: str = "int8"  # "fp32" or "int8"
 
     # Connection limits

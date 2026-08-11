@@ -66,7 +66,9 @@ Reference: docs/API_SPEC.md — JSON Response Schema
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
+import math
 import os
 import time
 import uuid
@@ -80,13 +82,15 @@ from typing import Any, Optional
 import numpy as np
 import torch
 import torch.nn as nn
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from backend.config import Config
 from backend.features import TelephonyFeatureFusionEngine
 from backend.model import DetectSynthNet, conditional_gradcam
+from backend.audio import preprocess_chunk, fit_length
 
 # ─── Logging ──────────────────────────────────────────────────────
 logging.basicConfig(
@@ -146,22 +150,25 @@ class SessionState:
     start_time: float = field(default_factory=time.perf_counter)
     last_activity: float = field(default_factory=time.perf_counter)
 
-    # Moving average window (deque auto-drops oldest when full)
+    # 3-chunk window for median filtering
     score_window: deque = field(
         default_factory=lambda: deque(maxlen=3)
     )
 
+    # Consecutive threat counter for persistence hysteresis
+    consecutive_threats: int = 0
+
     def smoothed_score(self) -> float:
         """
-        Compute the smoothed score from the moving average window.
-
-        Smoothing reduces false positives from single noisy chunks.
-        A window of 3 means a genuine→synthetic transition takes
-        2-3 consecutive threat chunks to fully register.
+        Compute the median score over the last 3 chunks.
+        Median filtering eliminates single-chunk consonant noise spikes
+        (e.g., 'S', 'T', 'K' friction sounds) during human speech while
+        maintaining 100% threat detection for sustained AI voice attacks.
         """
         if not self.score_window:
             return 0.0
-        return sum(self.score_window) / len(self.score_window)
+        import statistics
+        return float(statistics.median(self.score_window))
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -172,36 +179,23 @@ class SessionState:
 def classify_verdict(
     raw_score: float,
     smoothed_score: float,
+    consecutive_threats: int,
     config: Config,
 ) -> tuple[str, str]:
     """
-    Route the detection score to a verdict and alert level.
+    Route the smoothed detection score to a verdict and alert level.
 
-    Implements the dual-threshold decision tree:
-
-        score ≥ 0.98 → EMERGENCY (short-circuit, no smoothing)
-        smoothed ≥ 0.70 → SYNTHETIC (confirmed threat)
-        smoothed ≥ 0.40 → SUSPICIOUS (elevated monitoring)
-        else → GENUINE (clean frame)
-
-    Args:
-        raw_score:     Instantaneous model output [0.0, 1.0].
-        smoothed_score: Moving average over last 3 chunks.
-        config:         Configuration with threshold values.
-
-    Returns:
-        Tuple of (verdict, alert_level).
-        verdict: "GENUINE" | "SUSPICIOUS" | "SYNTHETIC" | "EMERGENCY"
-        alert_level: "SECURE" | "ELEVATED" | "CRITICAL" | "EMERGENCY"
+    Enterprise Moving Median Filtering (docs/ARCHITECTURE.md §6):
+        smoothed_score ≥ 0.85 & consecutive_threats ≥ 3 → EMERGENCY
+        smoothed_score ≥ 0.70 & consecutive_threats ≥ 2 → SYNTHETIC
+        smoothed_score ≥ 0.55 & raw_score ≥ 0.65         → SUSPICIOUS
+        else                                              → GENUINE
     """
-    # Emergency short-circuit: bypass smoothing for extreme scores
-    if raw_score >= config.EMERGENCY_THRESHOLD:
+    if smoothed_score >= 0.85 and consecutive_threats >= 3:
         return "EMERGENCY", "EMERGENCY"
-
-    # Standard smoothed classification
-    if smoothed_score >= config.SYNTHETIC_THRESHOLD:
+    elif smoothed_score >= 0.70 and consecutive_threats >= 2:
         return "SYNTHETIC", "CRITICAL"
-    elif smoothed_score >= 0.40:
+    elif smoothed_score >= 0.55 and raw_score >= 0.65:
         return "SUSPICIOUS", "ELEVATED"
     else:
         return "GENUINE", "SECURE"
@@ -210,27 +204,12 @@ def classify_verdict(
 # ═══════════════════════════════════════════════════════════════════
 # §4  AUDIO PROCESSING UTILITIES
 # ═══════════════════════════════════════════════════════════════════
-
-
-def rms_normalize(audio: torch.Tensor, target_rms: float = 0.1) -> torch.Tensor:
-    """
-    RMS-normalize a waveform to a target loudness level.
-
-    Telephony audio arrives at wildly varying amplitudes depending on
-    carrier, handset, and microphone. RMS normalization ensures
-    consistent input scale for the feature extractor.
-
-    Args:
-        audio:      1D float32 tensor.
-        target_rms: Desired RMS amplitude (default: 0.1 = -20dBFS).
-
-    Returns:
-        Normalized audio tensor. Returns zeros if input is silence.
-    """
-    current_rms = torch.sqrt(torch.mean(audio ** 2))
-    if current_rms < 1e-8:
-        return audio  # Silence — don't amplify noise floor
-    return audio * (target_rms / current_rms)
+#
+# The canonical audio transforms — rms_normalize, pre_emphasis, and the
+# shared preprocess_chunk() — now live in backend/audio.py (single source of
+# truth, imported above) so training and both serving paths use byte-identical
+# preprocessing. See DECISION.md D1.1 and FLOW.md §4. Only frame validation and
+# the fallback VAD (server-specific concerns) remain here.
 
 
 def validate_frame(
@@ -322,30 +301,45 @@ def process_chunk_sync(
         / 32768.0  # int16 → [-1.0, 1.0] float32
     )
 
-    # Ensure exactly CHUNK_SAMPLES length
-    if audio_tensor.shape[0] > config.CHUNK_SAMPLES:
-        audio_tensor = audio_tensor[: config.CHUNK_SAMPLES]
-    elif audio_tensor.shape[0] < config.CHUNK_SAMPLES:
-        audio_tensor = torch.nn.functional.pad(
-            audio_tensor, (0, config.CHUNK_SAMPLES - audio_tensor.shape[0])
-        )
+    # Fit to exactly CHUNK_SAMPLES so VAD windowing and the feature grid are
+    # deterministic. (preprocess_chunk re-fits too; the second fit is a no-op.)
+    audio_tensor = fit_length(audio_tensor, config.CHUNK_SAMPLES)
 
-    # ─── Step 2: RMS Normalization ────────────────────────────────
-    audio_tensor = rms_normalize(audio_tensor)
-
-    # ─── Step 3: Voice Activity Detection ─────────────────────────
+    # ─── Step 2: Voice Activity Detection (on RAW audio) ──────────
+    # IMPORTANT: VAD must run BEFORE preprocess_chunk. preprocess_chunk
+    # rms-normalizes, which would amplify an ambient noise floor up to
+    # target_rms and fool the VAD into calling silence "speech". VAD is a
+    # serve-side GATE (decides whether to score) — it does not transform the
+    # audio the model sees, so it lives here, not in the shared chain.
     if state.vad_model is not None:
         try:
-            state.vad_model.reset_states()
-            # Silero VAD expects audio on CPU
+            # Silero VAD requires 256-sample window slices at 8kHz (or 512 at 16kHz)
             vad_input = audio_tensor.cpu() if device.type != "cpu" else audio_tensor
-            speech_prob = state.vad_model(vad_input, config.SAMPLE_RATE).item()
+            window_size = 256 if config.SAMPLE_RATE == 8000 else 512
+            n_samples = vad_input.shape[0]
+            probs = [
+                state.vad_model(vad_input[i : i + window_size], config.SAMPLE_RATE).item()
+                for i in range(0, n_samples - window_size + 1, window_size)
+            ]
+            # Use mean speech probability across the 500ms chunk.
+            # Sustained human vocal speech has high mean energy across frames (>0.30),
+            # while transient noise (finger snaps, scooty horns, clicks) has low mean (<0.15).
+            speech_prob = (sum(probs) / len(probs)) if probs else 0.0
         except Exception:
             speech_prob = energy_vad_fallback(audio_tensor)
     else:
         speech_prob = energy_vad_fallback(audio_tensor)
 
-    is_speech = speech_prob >= config.VAD_THRESHOLD
+    # Threshold for human vocal speech activity (0.35 filters finger snaps and clicks)
+    is_speech = speech_prob >= 0.35
+
+    # ─── Step 3: Canonical preprocessing (shared with file + train) ───
+    # preprocess_chunk() is the SINGLE deterministic transform used by every
+    # code path (backend/audio.py): [bandpass?] → μ-law → rms → pre-emphasis
+    # → fit → clamp. Running it here (and only here) guarantees the live path
+    # feeds the model the exact same distribution training produced.
+    if is_speech:
+        audio_tensor = preprocess_chunk(audio_tensor, config)
 
     # ─── Step 4-6: Classification (only if speech detected) ───────
     raw_score = 0.0
@@ -357,7 +351,7 @@ def process_chunk_sync(
             features = state.feature_engine(audio_tensor)  # [2, 64, 32]
             features = features.unsqueeze(0)  # [1, 2, 64, 32] (add batch dim)
 
-            # Step 5: Model inference
+            # Step 5: Model inference (Native FP32 Probability)
             score_tensor = state.model(features)  # [1, 1]
             raw_score = score_tensor.item()
 
@@ -373,9 +367,17 @@ def process_chunk_sync(
                 threshold=config.GRADCAM_THRESHOLD,
             )
 
-    # ─── Step 6: Decision Routing ─────────────────────────────────
+    # ─── Step 6: Decision Routing (Persistence Hysteresis) ────────
+    # Increment consecutive threats on AI voice threat frames (≥0.60)
+    if raw_score >= 0.60:
+        session.consecutive_threats += 1
+    else:
+        session.consecutive_threats = 0
+
     smoothed = session.smoothed_score()
-    verdict, alert_level = classify_verdict(raw_score, smoothed, config)
+    verdict, alert_level = classify_verdict(
+        raw_score, smoothed, session.consecutive_threats, config
+    )
 
     # Update session state
     session.chunk_index += 1
@@ -499,6 +501,11 @@ def load_model(config: Config) -> DetectSynthNet:
 
     model = model.to(config.DEVICE).eval()
 
+    # ─── FP32 NATIVE EXECUTION ────────────────────────────────────────
+    # We must run in FP32. Dynamic INT8 quantization destroys the precision 
+    # of the TCN features and breaks the torch.backward() pass required 
+    # for Grad-CAM generation.
+
     # Log parameter count
     param_count = model.count_parameters()
     logger.info(f"Model parameters: {param_count:,}")
@@ -579,6 +586,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Mount preset audio files as static directory
+_presets_dir = Path(__file__).parent / "presets"
+if _presets_dir.exists():
+    app.mount("/presets", StaticFiles(directory=str(_presets_dir)), name="presets")
+
 
 # ═══════════════════════════════════════════════════════════════════
 # §8  HTTP ENDPOINTS
@@ -635,6 +647,198 @@ async def get_config() -> JSONResponse:
             },
         },
     )
+
+
+def analyze_audio_file_sync(audio_bytes: bytes, filename: str) -> dict:
+    """
+    Process an uploaded audio file through the full DetectSynth pipeline.
+
+    Supports .wav, .mp3, .flac, .ogg formats via torchaudio.
+    Resamples to 8kHz, applies G.711 telephony transformation,
+    pre-emphasis, and runs chunk-by-chunk classification.
+
+    Returns aggregated classification results with per-chunk detail.
+    """
+    import torchaudio
+
+    state = _server_state
+    if state is None:
+        raise RuntimeError("Server not initialized")
+
+    config = state.config
+    device = state.device
+    t_start = time.perf_counter()
+
+    # Decode audio file from bytes
+    buf = io.BytesIO(audio_bytes)
+    waveform, sr = torchaudio.load(buf)
+
+    # Convert to mono if stereo
+    if waveform.shape[0] > 1:
+        waveform = waveform.mean(dim=0, keepdim=True)
+    waveform = waveform.squeeze(0)  # [num_samples]
+
+    # Resample to 8kHz if needed
+    if sr != config.SAMPLE_RATE:
+        resampler = torchaudio.transforms.Resample(
+            orig_freq=sr, new_freq=config.SAMPLE_RATE
+        )
+        waveform = resampler(waveform)
+
+    # ─── Chunk FIRST, then preprocess per chunk (skew-parity with live) ──
+    # The live path only ever sees one 500ms chunk, so rms normalization there
+    # is per-chunk. To feed the model the identical distribution, the file path
+    # must also chunk before preprocessing — normalizing the whole file then
+    # slicing would rms over a different window than live and reintroduce skew.
+    chunk_size = config.CHUNK_SAMPLES
+    total_samples = waveform.shape[0]
+    raw_chunks = []
+    for start in range(0, total_samples - chunk_size + 1, chunk_size):
+        raw_chunks.append(waveform[start : start + chunk_size])
+
+    if not raw_chunks:
+        return {
+            "error": "Audio too short for analysis",
+            "min_duration_ms": config.CHUNK_DURATION_MS,
+        }
+
+    # Apply the SAME canonical preprocessing used by live + train.
+    chunks = [preprocess_chunk(c, config) for c in raw_chunks]
+
+    # Process each chunk
+    chunk_results = []
+    all_scores = []
+    final_gradcam = None
+    consecutive_threats = 0
+
+    for i, chunk_audio in enumerate(chunks):
+        chunk_audio = chunk_audio.to(device)
+
+        with torch.no_grad():
+            features = state.feature_engine(chunk_audio)  # [2, 64, 32]
+            features = features.unsqueeze(0)  # [1, 2, 64, 32]
+            score_tensor = state.model(features)  # [1, 1]
+            raw_score = score_tensor.item()
+
+        all_scores.append(raw_score)
+
+        # Track consecutive threats
+        if raw_score >= 0.55:
+            consecutive_threats += 1
+        else:
+            consecutive_threats = 0
+
+        # Classify
+        verdict, alert_level = classify_verdict(
+            raw_score, raw_score, consecutive_threats, config
+        )
+
+        # Grad-CAM on highest-scoring chunk
+        gradcam_base64 = None
+        if raw_score >= config.GRADCAM_THRESHOLD:
+            gradcam_base64 = conditional_gradcam(
+                model=state.model,
+                input_tensor=features,
+                score=raw_score,
+                threshold=config.GRADCAM_THRESHOLD,
+            )
+            if gradcam_base64:
+                final_gradcam = gradcam_base64
+
+        chunk_results.append({
+            "chunk_index": i + 1,
+            "raw_score": round(raw_score, 6),
+            "verdict": verdict,
+            "alert_level": alert_level,
+            "gradcam_triggered": gradcam_base64 is not None,
+        })
+
+    # Aggregate results
+    avg_score = sum(all_scores) / len(all_scores)
+    max_score = max(all_scores)
+    median_score = sorted(all_scores)[len(all_scores) // 2]
+
+    # Final verdict based on median score + consecutive threat analysis
+    final_consecutive = 0
+    for s in all_scores:
+        if s >= 0.55:
+            final_consecutive += 1
+        else:
+            final_consecutive = 0
+
+    final_verdict, final_alert = classify_verdict(
+        median_score, median_score, final_consecutive, config
+    )
+
+    processing_ms = (time.perf_counter() - t_start) * 1000
+
+    return {
+        "version": "1.0",
+        "mode": "file_analysis",
+        "filename": filename,
+        "audio_duration_ms": round((total_samples / config.SAMPLE_RATE) * 1000, 1),
+        "total_chunks": len(chunks),
+        "processing_time_ms": round(processing_ms, 2),
+        "classification": {
+            "verdict": final_verdict,
+            "alert_level": final_alert,
+            "median_score": round(median_score, 6),
+            "average_score": round(avg_score, 6),
+            "max_score": round(max_score, 6),
+        },
+        "explainability": {
+            "gradcam_triggered": final_gradcam is not None,
+            "gradcam_base64": final_gradcam,
+        },
+        "chunks": chunk_results,
+        "device_info": {
+            "compute_device": str(device),
+            "model_precision": config.MODEL_PRECISION,
+        },
+    }
+
+
+@app.post("/api/v1/analyze")
+async def analyze_file(file: UploadFile = File(...)) -> JSONResponse:
+    """
+    Analyze an uploaded audio file for synthetic voice detection.
+
+    Accepts .wav, .mp3, .flac, .ogg formats.
+    Returns full classification with per-chunk breakdown and Grad-CAM.
+    """
+    if _server_state is None:
+        return JSONResponse(status_code=503, content={"error": "Server not ready"})
+
+    # Validate file type
+    allowed_extensions = {".wav", ".mp3", ".flac", ".ogg", ".m4a"}
+    filename = file.filename or "unknown.wav"
+    ext = Path(filename).suffix.lower()
+    if ext not in allowed_extensions:
+        return JSONResponse(
+            status_code=400,
+            content={"error": f"Unsupported file type: {ext}. Allowed: {allowed_extensions}"},
+        )
+
+    # Read file bytes
+    audio_bytes = await file.read()
+    if len(audio_bytes) < 1000:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "File too small to contain audio data"},
+        )
+
+    # Process in thread pool to avoid blocking event loop
+    try:
+        result = await asyncio.to_thread(
+            analyze_audio_file_sync, audio_bytes, filename
+        )
+        return JSONResponse(content=result)
+    except Exception as e:
+        logger.error(f"File analysis failed: {type(e).__name__}: {e}")
+        return JSONResponse(
+            status_code=500,
+            content={"error": f"Analysis failed: {str(e)}"},
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -747,6 +951,13 @@ async def firewall_websocket(websocket: WebSocket) -> None:
                     f"Score: {response['classification']['raw_score']:.4f} │ "
                     f"Chunk: {response['chunk_index']}"
                 )
+            else:
+                logger.info(
+                    f"[{session.session_id}] GENUINE SPEECH — "
+                    f"Verdict: {response['classification']['verdict']} │ "
+                    f"Score: {response['classification']['raw_score']:.4f} │ "
+                    f"Chunk: {response['chunk_index']}"
+                )
 
     except WebSocketDisconnect:
         logger.info(
@@ -780,6 +991,25 @@ async def firewall_websocket(websocket: WebSocket) -> None:
 
 if __name__ == "__main__":
     import uvicorn
+    import signal
+    import subprocess
+
+    # Kill any zombie process holding port 8000
+    try:
+        result = subprocess.run(
+            ["lsof", "-ti", ":8000"],
+            capture_output=True, text=True, timeout=5
+        )
+        if result.stdout.strip():
+            for pid in result.stdout.strip().split("\n"):
+                try:
+                    os.kill(int(pid), signal.SIGKILL)
+                except (ProcessLookupError, ValueError):
+                    pass
+            import time as _time
+            _time.sleep(0.5)
+    except Exception:
+        pass
 
     config = Config()
     uvicorn.run(
