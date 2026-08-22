@@ -28,8 +28,26 @@ ENV PATH=/home/detectsynth/.local/bin:$PATH
 
 # Copy backend source code
 COPY backend/ ./backend/
-# Ensure the weights directory exists
-RUN mkdir -p /app/weights
+# Copy model weights INTO the image. docker-compose mounts weights/ as a
+# read-only volume locally (host bind mounts don't exist off a developer's
+# machine), so a platform without that mount — Hugging Face Spaces — needs
+# the two checkpoints baked in. requirements.txt/backend/weights are all
+# that FUSION_CHECKPOINTS needs to start; nothing else in weights/ ships.
+COPY weights/detect_synth.d42.pth weights/detect_synth.d42.pth.meta.json ./weights/
+COPY weights/detect_synth.d62.pth weights/detect_synth.d62.pth.meta.json ./weights/
+
+# matplotlib (backend/model.py, Grad-CAM colormap) writes a font cache on
+# first import, normally to $HOME. MPLCONFIGDIR overrides that directly and
+# is the mechanism matplotlib itself provides for this — NOT changing $HOME,
+# which pip's --user site-packages resolution also depends on at runtime.
+# Learned the hard way: an earlier version of this Dockerfile set ENV
+# HOME=/tmp for the same matplotlib reason, and broke `import numpy` on
+# every request — pip installed packages to /home/detectsynth/.local in the
+# builder stage, and Python's user-site lookup recomputes that path from
+# $HOME, so redirecting HOME silently pointed it at an empty /tmp/.local.
+# Caught by a local `docker run` smoke test before this ever reached a
+# real deployment.
+ENV MPLCONFIGDIR=/tmp/mplconfig
 
 # Change ownership to non-root user
 RUN chown -R detectsynth:detectsynth /app
