@@ -1,0 +1,59 @@
+{
+  "experiment": "user-recorded audio, 2026-era TTS vs genuine human, acoustic replay chain",
+  "chain": "source played on phone speaker -> air -> laptop mic -> QuickTime AAC 48 kHz mono. IDENTICAL for both classes, which is what makes the comparison valid.",
+  "date": "2026-08-17",
+  "n_real": 6,
+  "n_fake": 5,
+  "caveat": "n=6/5. Confidence intervals are very wide. The ElevenLabs inversion is reported anyway because it is total (0/2 above ANY real clip), not marginal.",
+  "call_mean_scores": {
+    "real": {
+      "Human1": 0.349,
+      "Human2_part1": 0.3534,
+      "Human2_part2": 0.3467,
+      "Human2_part3": 0.5059,
+      "Human2_part4": 0.516,
+      "Human2_part5": 0.4811
+    },
+    "fake_elevenlabs": {
+      "Deepfake_1": 0.1599,
+      "DeepFake_2": 0.1174
+    },
+    "fake_sarvam_8k": {
+      "DeepFake_3": 0.6074,
+      "DeepFake_4": 0.6363,
+      "DeepFake_5": 0.5923
+    }
+  },
+  "eer_pct": {
+    "all_fakes": 36.67,
+    "sarvam_only": 0.0,
+    "elevenlabs_only": 100.0
+  },
+  "shipped_thresholds_on_this_data": {
+    "SUSPICIOUS_0.187": {
+      "real_flagged": "6/6",
+      "fake_caught": "3/5"
+    },
+    "SYNTHETIC_0.280": {
+      "real_flagged": "6/6",
+      "fake_caught": "3/5"
+    },
+    "EMERGENCY_0.450": {
+      "real_flagged": "3/6",
+      "fake_caught": "3/5"
+    }
+  },
+  "best_zero_false_alarm_threshold": {
+    "value": 0.52,
+    "catches": "3/5",
+    "note": "all Sarvam, neither ElevenLabs"
+  },
+  "findings": [
+    "F1 ACOUSTIC SHIFT: genuine human speech through the replay chain scores mean 0.425 (range 0.347-0.516) vs 0.095 for clean-corpus bonafide. The whole distribution moves up ~0.33. Every shipped threshold was calibrated on clean corpus audio and is INVALID for acoustically captured audio: 6/6 real clips exceed SUSPICIOUS.",
+    "F2 ELEVENLABS INVERSION: 2/2 ElevenLabs clips score 0.117-0.160, BELOW every genuine clip. Not merely missed - ranked as more human than humans. EER 100%: perfectly separable in the WRONG direction.",
+    "F3 SARVAM DETECTED: 3/3 Sarvam clips at 0.592-0.636, cleanly above every genuine clip. EER 0%. Generalisation to 2026 TTS is vendor-dependent, not uniform.",
+    "F4 EVIDENCE GUARD MASKED THE FAILURE: 4 of 11 clips returned GENUINE only because they had <30 speech chunks (insufficient_evidence), not because they scored safe. Their means were 0.35-0.64. The guard bought silence, not safety."
+  ],
+  "implication_for_demo": "The live-microphone demo is at risk: the mic path is an acoustic condition, not the clean-corpus condition the thresholds were built on. Presets remain correct because they are corpus audio.",
+  "not_a_pipeline_artifact": "All 7 source files are byte-format identical (1 ch, 48 kHz, AAC) and took one code path. Codec, sample rate and channel are controlled by construction."
+}

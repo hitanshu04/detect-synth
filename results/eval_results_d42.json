@@ -1,0 +1,79 @@
+{
+  "split": "eval",
+  "subset": "full",
+  "weights": "weights/detect_synth.d42.pth",
+  "n_utterances": 71237,
+  "n_bonafide": 7355,
+  "n_spoof": 63882,
+  "pooled_eval_eer_pct": 24.8976,
+  "pooled_threshold": 0.355819,
+  "scoring": "full_utterance_mean_500ms_windows",
+  "note": "EER on UNSEEN attacks A07\u2013A19; comparable to the dev headline because both use backend.train.score_utterances (D3.4/D4.1).",
+  "per_attack_eer": {
+    "A07": {
+      "eer_pct": 43.6948,
+      "n_spoof": 4914,
+      "threshold": 0.299845
+    },
+    "A08": {
+      "eer_pct": 8.2643,
+      "n_spoof": 4914,
+      "threshold": 0.456249
+    },
+    "A09": {
+      "eer_pct": 2.1119,
+      "n_spoof": 4914,
+      "threshold": 0.614508
+    },
+    "A10": {
+      "eer_pct": 39.213,
+      "n_spoof": 4914,
+      "threshold": 0.311522
+    },
+    "A11": {
+      "eer_pct": 19.4316,
+      "n_spoof": 4914,
+      "threshold": 0.378712
+    },
+    "A12": {
+      "eer_pct": 36.1402,
+      "n_spoof": 4914,
+      "threshold": 0.320255
+    },
+    "A13": {
+      "eer_pct": 16.8478,
+      "n_spoof": 4914,
+      "threshold": 0.391317
+    },
+    "A14": {
+      "eer_pct": 39.0092,
+      "n_spoof": 4914,
+      "threshold": 0.31187
+    },
+    "A15": {
+      "eer_pct": 23.1801,
+      "n_spoof": 4914,
+      "threshold": 0.362642
+    },
+    "A16": {
+      "eer_pct": 28.2426,
+      "n_spoof": 4914,
+      "threshold": 0.344336
+    },
+    "A17": {
+      "eer_pct": 13.1706,
+      "n_spoof": 4914,
+      "threshold": 0.412832
+    },
+    "A18": {
+      "eer_pct": 23.1971,
+      "n_spoof": 4914,
+      "threshold": 0.362472
+    },
+    "A19": {
+      "eer_pct": 15.6899,
+      "n_spoof": 4914,
+      "threshold": 0.3969
+    }
+  }
+}

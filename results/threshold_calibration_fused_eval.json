@@ -1,0 +1,13 @@
+{
+  "thresholds": {
+    "SUSPICIOUS": 0.152,
+    "SYNTHETIC": 0.179,
+    "EMERGENCY": 0.295
+  },
+  "basis": "eval A07-A19 quantiles of the bonafide fused-score distribution",
+  "far_budgets": {
+    "SUSPICIOUS": 0.1,
+    "SYNTHETIC": 0.05,
+    "EMERGENCY": 0.01
+  }
+}

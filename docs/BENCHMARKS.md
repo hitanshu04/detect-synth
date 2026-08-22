@@ -1,311 +1,262 @@
-# Detect-Synth — Performance Benchmarks & Latency Budgets
+# DetectSynth — Measured Performance
 
-> **Document Version:** 1.0.0
-> **Classification:** Internal — Engineering
-> **Last Updated:** 2026-07-21
-> **Owner:** Detect-Synth Core Engineering
-
----
-
-## 1. Overview
-
-This document defines the quantitative performance targets, benchmark methodology, and latency budget allocation for Detect-Synth. All benchmarks are measured against telephony-grade audio (8kHz, mono, G.711 μ-law simulation).
-
----
-
-## 2. End-to-End Latency Budget
-
-### 2.1 Pipeline Stage Breakdown
-
-| # | Pipeline Stage | Target Latency | Method | Blocking? |
-|---|---|---|---|---|
-| 1 | WebSocket Frame Receive | ≤2ms | Kernel TCP buffer → Python bytes | No (async) |
-| 2 | Zero-Copy Tensor Conversion | ≤1ms | `np.frombuffer` → `torch.from_numpy` | No (view) |
-| 3 | Silero VAD Inference | ≤5ms | ONNX Runtime CPU-optimized graph | No (thread) |
-| 4 | RMS Amplitude Normalization | ≤1ms | Vectorized NumPy `sqrt(mean(x²))` | No (inline) |
-| 5 | Log-Mel Spectrogram Extraction | ≤4ms | `torchaudio.transforms.MelSpectrogram` | No (thread) |
-| 6 | LFCC Extraction + Interpolation | ≤4ms | `torchaudio.transforms.LFCC` + `F.interpolate` | No (thread) |
-| 7 | Channel Concatenation | ≤0.5ms | `torch.cat` along dim=0 | No (inline) |
-| 8 | EfficientNet-B0 CNN Forward | ≤15ms | INT8 quantized conv layers | No (thread) |
-| 9 | TCN Forward | ≤8ms | INT8 quantized causal conv1d | No (thread) |
-| 10 | Classification Head + Sigmoid | ≤0.5ms | FC → Sigmoid scalar output | No (inline) |
-| 11 | Decision Routing + Smoothing | ≤1ms | Deque append + mean | No (inline) |
-| 12 | JSON Serialization + WS Send | ≤2ms | Pre-templated `json.dumps` | No (async) |
-| | **Total (clean frame)** | **≤44ms** | | |
-| 13 | Grad-CAM (conditional, ≥0.75) | ≤15ms | Backward pass + heatmap render | No (thread) |
-| | **Total (threat frame)** | **≤59ms** | | |
-
-### 2.2 Latency Budget Visualization
-
-```
-0ms    10ms    20ms    30ms    40ms    50ms    60ms
-│       │       │       │       │       │       │
-├─WS+ZC─┤                                       │  ← Receive + Zero-Copy (3ms)
-│        ├─VAD──┤                                │  ← Silero VAD (5ms)
-│               ├─RMS┤                           │  ← RMS Normalize (1ms)
-│                    ├──Features──┤               │  ← Mel + LFCC + Cat (8.5ms)
-│                                ├─────CNN──────┤│  ← EfficientNet (15ms)
-│                                               ├┤  ← TCN + Head (8.5ms)
-│                                                ├┤  ← Route + Send (3ms)
-│◄─────────── CLEAN FRAME: ~44ms ──────────────►│
-│                                                ├──GradCAM──┤  ← Conditional (15ms)
-│◄─────────── THREAT FRAME: ~59ms ──────────────────────────►│
-```
-
-> **Note:** Grad-CAM exceeds the 50ms budget by ~9ms on threat frames. This is acceptable because:
-> 1. Threat frames are rare (<5% of traffic in normal operation)
-> 2. Grad-CAM runs in a background thread — it does not block the next frame's processing
-> 3. The heatmap is delivered asynchronously alongside the verdict
+> **Version:** 2.0.0 — supersedes 1.0.0 entirely
+> **Last updated:** 2026-08-14
+>
+> **⚠️ Correction notice.** Version 1.0.0 of this document presented a
+> stage-by-stage latency budget (≤44 ms clean / ≤59 ms threat) and classification
+> figures (EER 4.2%, AUC 0.978, F1 0.945) as if measured. **None of them were.**
+> No training run and no benchmark had been executed when they were written, and
+> the pipeline they described (EfficientNet-B0 + causal TCN, INT8 quantized) is
+> not the pipeline that exists.
+>
+> This version contains only measurements, each naming its artifact and method.
+> Where something has not been measured, it says so rather than estimating.
 
 ---
 
-## 3. Classification Performance Targets
+## 1. How these numbers were produced
 
-### 3.1 Primary Metrics
-
-| Metric | Definition | Target | Evaluation Condition |
-|---|---|---|---|
-| **EER** | Equal Error Rate — point where FAR = FRR | ≤5.0% | 8kHz G.711 telephony simulation |
-| **FAR** | False Acceptance Rate — synthetic misclassified as genuine | ≤2.0% | At operating threshold |
-| **FRR** | False Rejection Rate — genuine misclassified as synthetic | ≤8.0% | At operating threshold |
-| **AUC-ROC** | Area Under ROC Curve | ≥0.97 | Full threshold sweep |
-| **F1 Score** | Harmonic mean of precision and recall | ≥0.93 | At operating threshold |
-
-### 3.2 Performance Under Degradation
-
-| Condition | Expected EER Impact | Mitigation |
-|---|---|---|
-| Clean 16kHz audio | ≤3.0% (baseline) | Native model capability |
-| G.711 μ-law 8kHz | ≤5.0% (+2.0%) | Telephony augmentation in training |
-| AMR-NB 8kHz | ≤6.0% (+3.0%) | Codec diversity in augmentation |
-| 5% packet loss | ≤6.5% (+3.5%) | Stochastic frame dropout in training |
-| 10% packet loss | ≤8.0% (+5.0%) | Graceful degradation boundary |
-| Background noise (20dB SNR) | ≤7.0% (+4.0%) | RMS normalization + noise robustness |
-
-### 3.3 Deepfake System Coverage
-
-| TTS/VC System | Category | Expected Detection Rate |
-|---|---|---|
-| VALL-E / VALL-E X | Zero-shot TTS | ≥92% |
-| XTTS v2 | Multi-speaker TTS | ≥90% |
-| Bark | Neural codec TTS | ≥93% |
-| RVC v2 | Voice Conversion | ≥88% |
-| So-VITS-SVC 4.0 | Singing Voice Conversion | ≥91% |
-| OpenVoice | Voice Cloning | ≥89% |
-| Fish Audio | Real-time TTS | ≥87% |
-
----
-
-## 4. Resource Utilization Targets
-
-### 4.1 Model Size
-
-| Model Variant | Parameter Count | Disk Size | RAM Footprint |
-|---|---|---|---|
-| FP32 (training) | ~1.8M | ~30MB | ~120MB |
-| INT8 Quantized (inference) | ~1.8M | ~8MB | ~45MB |
-
-### 4.2 Per-Connection Memory
-
-| Component | Memory | Lifecycle |
-|---|---|---|
-| WebSocket connection state | ~2KB | Per connection |
-| Moving average window (3 floats) | ~24 bytes | Per connection |
-| Audio chunk buffer (4000 int16) | ~8KB | Per frame (released after processing) |
-| Feature tensor (2×64×32 float32) | ~16KB | Per frame (released after inference) |
-| Grad-CAM output tensor | ~32KB | Conditional, per threat frame |
-
-### 4.3 Server-Level Resource Targets
-
-| Resource | Target (50 concurrent connections) |
+| | |
 |---|---|
-| Peak RAM | <512MB (model + all active buffers) |
-| CPU utilization | <70% on 8-core machine (INT8) |
-| GPU VRAM (if CUDA) | <1GB |
-| Network bandwidth | <2 Mbps inbound (50 × 8KB × 4 frames/sec) |
+| Hardware | Intel x86_64 CPU, 8 cores, 16 GB RAM. **No GPU.** MPS unavailable. |
+| Latency method | `benchmark_latency.py` — times the real `process_chunk_sync` path (`fit_length → preprocess_chunk → feature_engine → model`), 1 thread, 500 iterations. Grad-CAM timed separately because it is a threat-conditional post-process; folding it into every-chunk latency would misrepresent the common case. |
+| Accuracy method | `evaluate.py` — full-utterance mean over 500 ms windows, using the **same** `score_utterances()` that produces the dev headline, so dev and eval are directly comparable. |
+| Model | `weights/detect_synth.d42.pth` — LFCC-LCNN, 242,177 parameters, FP32 |
+| Artifacts | `results/latency_results.json`, `results/eval_results_d42.json`, `results/eval_results.json` |
+
+**Percentiles, not means.** Tail latency is what makes a live audio stream
+stutter; a mean hides it.
 
 ---
 
-## 5. Benchmark Methodology
+## 2. Latency — measured
 
-### 5.1 Latency Benchmarking
+| Path | Mean | P50 | P90 | **P99** | Max |
+|---|---:|---:|---:|---:|---:|
+| **Score only** (every chunk) | 9.21 ms | 8.87 ms | 10.48 ms | **14.02 ms** | 53.38 ms |
+| **+ Grad-CAM** (threat frames only) | 28.59 ms | 28.24 ms | 30.60 ms | 37.37 ms | 40.42 ms |
 
-```python
-"""
-Latency benchmark script — measures per-stage execution time.
-Run: python -m benchmarks.latency_bench
-"""
-import time
-import torch
-import numpy as np
-from backend.config import Config
-from backend.features import TelephonyFeatureFusionEngine
-from backend.model import DetectSynthNet
+Against the 500 ms real-time budget for a 500 ms chunk:
 
-config = Config()
-device = config.DEVICE
-model = DetectSynthNet(config).to(device).eval()
-feature_engine = TelephonyFeatureFusionEngine(config)
+> **Real-time factor at P99: ~19× end-to-end.** A single CPU thread sustains a
+> live stream with ~95% headroom, and Grad-CAM still fits inside the budget on
+> the frames where it fires.
 
-# Simulate 500ms PCM chunk
-raw_bytes = np.random.randint(-32768, 32767, size=4000, dtype=np.int16).tobytes()
+**⚠️ Correction (2026-08-14).** The score-only row above **excludes the Silero
+VAD**, which `process_chunk_sync` runs on *every* chunk. Measured separately:
 
-NUM_ITERATIONS = 1000
-timings = {stage: [] for stage in [
-    "zero_copy", "vad", "rms_norm", "features", "inference", "total"
-]}
+| VAD stage | mean | P50 | P90 | P99 |
+|---|---:|---:|---:|---:|
+| Silero VAD (15 × 256-sample windows) | 7.72 ms | 7.56 | 8.63 | **12.11** |
 
-for _ in range(NUM_ITERATIONS):
-    t_total = time.perf_counter()
+So the honest end-to-end figure is **~26 ms P99 → ~19× real-time**, not 14.0 ms
+→ 35.7×. `benchmark_latency.py` timed `fit_length → preprocess_chunk →
+feature_engine → model` while its docstring claimed to time "the REAL scored
+path". Both the number and the docstring were wrong; the number is corrected
+here and the omission is now stated in §7.
 
-    # Stage 1: Zero-copy conversion
-    t = time.perf_counter()
-    audio_np = np.frombuffer(raw_bytes, dtype=np.int16)
-    audio_tensor = torch.from_numpy(audio_np).to(device).float() / 32768.0
-    timings["zero_copy"].append((time.perf_counter() - t) * 1000)
+**What this means architecturally.** The 242,177-parameter model is what makes
+CPU-only deployment viable. This is the reason the project retains an LCNN rather
+than adopting a large self-supervised front-end: a ~300M-parameter SSL model
+would need a GPU per concurrent call, which does not deploy on telephony
+infrastructure.
 
-    # Stage 2: RMS normalization
-    t = time.perf_counter()
-    rms = torch.sqrt(torch.mean(audio_tensor ** 2))
-    audio_norm = audio_tensor / (rms + 1e-8)
-    timings["rms_norm"].append((time.perf_counter() - t) * 1000)
+**Not measured:** network transit and browser capture; throughput under
+concurrent load; memory under sustained connections. **The VAD stage was
+omitted from the original benchmark** and is reported above from a separate
+measurement — `benchmark_latency.py` itself has not yet been changed to include
+it inline.
+The stage-by-stage breakdown in v1.0.0 was fabricated and has been deleted rather
+than replaced with estimates.
 
-    # Stage 3: Feature extraction
-    t = time.perf_counter()
-    features = feature_engine.extract(audio_norm)
-    timings["features"].append((time.perf_counter() - t) * 1000)
+---
 
-    # Stage 4: Model inference
-    t = time.perf_counter()
-    with torch.no_grad():
-        score = model(features.unsqueeze(0).to(device))
-    timings["inference"].append((time.perf_counter() - t) * 1000)
+## 3. Accuracy — measured
 
-    timings["total"].append((time.perf_counter() - t_total) * 1000)
+### 3.1 Headline
 
-# Report
-for stage, times in timings.items():
-    times.sort()
-    print(f"{stage:>12}: avg={sum(times)/len(times):.1f}ms  "
-          f"p50={times[len(times)//2]:.1f}ms  "
-          f"p95={times[int(len(times)*0.95)]:.1f}ms  "
-          f"p99={times[int(len(times)*0.99)]:.1f}ms")
-```
+| Split | Attacks | EER | Threshold |
+|---|---|---:|---:|
+| dev | A01–A06 (**seen in training**) | 16.72% | — |
+| **eval** | **A07–A19 (never trained on)** | **24.90%** | 0.3558 |
 
-### 5.2 Throughput Benchmarking
+71,237 eval utterances (7,355 bonafide / 63,882 spoof).
 
-```python
-"""
-Throughput benchmark — measures maximum frames/second.
-"""
-import asyncio
-import websockets
-import numpy as np
-import time
+**Only the eval number should be quoted.** Train and dev share attacks A01–A06,
+so the dev figure partly measures memorization rather than detection.
 
-async def benchmark_throughput(uri: str, num_frames: int = 500):
-    chunk = np.random.randint(-32768, 32767, size=4000, dtype=np.int16).tobytes()
+### 3.2 Per-attack EER — unseen attacks
 
-    async with websockets.connect(uri) as ws:
-        start = time.perf_counter()
-        for i in range(num_frames):
-            await ws.send(chunk)
-            response = await ws.recv()  # Wait for verdict
-        elapsed = time.perf_counter() - start
+| Attack | EER | Attack | EER |
+|---|---:|---|---:|
+| A09 | 2.11% | A15 | 23.18% |
+| A08 | 8.26% | A18 | 23.20% |
+| A17 | 13.17% | A16 | 28.24% |
+| A19 | 15.69% | A12 | 36.14% |
+| A13 | 16.85% | A14 | 39.01% |
+| A11 | 19.43% | A10 | 39.21% |
+| | | A07 | 43.69% |
 
-    fps = num_frames / elapsed
-    avg_rtt = (elapsed / num_frames) * 1000
-    print(f"Throughput: {fps:.1f} frames/sec")
-    print(f"Average RTT: {avg_rtt:.1f}ms")
-    print(f"Total time: {elapsed:.1f}s for {num_frames} frames")
+Detection spans more than 20× across synthesis methods. A pooled figure alone
+would be misleading.
 
-asyncio.run(benchmark_throughput("ws://localhost:8000/ws/v1/firewall"))
-```
+### 3.3 Effect of channel-coloration augmentation
 
-### 5.3 Concurrent Connection Stress Test
+The first honest evaluation exposed **shortcut learning**: A07 and A10 scored
+above 50% EER — worse than chance — meaning the model rated those fakes *below*
+real speech, having memorized the six training attacks' channel fingerprints.
 
-```python
-"""
-Stress test — simulates N concurrent WebSocket connections.
-"""
-import asyncio
-import websockets
-import numpy as np
-import time
+| | baseline (d41) | + coloration (d42) | Δ |
+|---|---:|---:|---:|
+| **Pooled eval EER** | **31.36%** | **24.90%** | **−6.46** |
+| A07 | 60.15% | 43.69% | −16.46 |
+| A10 | 53.66% | 39.21% | −14.45 |
+| A11 | 33.34% | 19.43% | −13.90 |
+| A12 | 45.77% | 36.14% | −9.63 |
+| A15 | 30.93% | 23.18% | −7.75 |
+| A13 | 24.57% | 16.85% | −7.72 |
+| A14 | 46.62% | 39.01% | −7.61 |
+| A16 | 32.46% | 28.24% | −4.21 |
+| A08 | 9.32% | 8.26% | −1.06 |
+| A09 | 2.53% | 2.11% | −0.41 |
+| A18 | 23.59% | 23.20% | −0.39 |
+| A19 | 14.33% | 15.69% | **+1.36** |
+| A17 | 11.60% | 13.17% | **+1.57** |
 
-async def client_session(uri: str, session_id: int, num_frames: int = 50):
-    chunk = np.random.randint(-32768, 32767, size=4000, dtype=np.int16).tobytes()
-    latencies = []
+Eleven of thirteen improved. The two regressions are on already-easy attacks and
+are the in-distribution cost of out-of-distribution robustness.
 
-    async with websockets.connect(uri) as ws:
-        for _ in range(num_frames):
-            t = time.perf_counter()
-            await ws.send(chunk)
-            await ws.recv()
-            latencies.append((time.perf_counter() - t) * 1000)
+Note that on the **dev** split (seen attacks) d41 and d42 are effectively tied —
+16.75% vs 17.00%, d41 marginally ahead. The gain appears only on unseen attacks.
+That divergence *is* the evidence that the augmentation did what it was meant to.
 
-    return session_id, latencies
+### 3.4 Streaming cost — chunk vs utterance
 
-async def stress_test(uri: str, num_clients: int = 50):
-    tasks = [client_session(uri, i) for i in range(num_clients)]
-    results = await asyncio.gather(*tasks)
+The evaluator scores whole utterances; the live product scores one 500 ms chunk.
+Measured on identical data (800 dev calls, 3,599 chunks, real serving path):
 
-    all_latencies = []
-    for session_id, latencies in results:
-        all_latencies.extend(latencies)
+| Scoring unit | EER |
+|---|---:|
+| Whole utterance (what `evaluate.py` reports) | **17.00%** |
+| Single 500 ms chunk (what the live product sees) | **22.73%** |
 
-    all_latencies.sort()
-    n = len(all_latencies)
-    print(f"Clients: {num_clients}")
-    print(f"Total frames: {n}")
-    print(f"Latency — avg: {sum(all_latencies)/n:.1f}ms  "
-          f"p50: {all_latencies[n//2]:.1f}ms  "
-          f"p95: {all_latencies[int(n*0.95)]:.1f}ms  "
-          f"p99: {all_latencies[int(n*0.99)]:.1f}ms")
+> **The product operates 5.7 EER points worse than the evaluator**, by
+> construction. A rolling 2–4 s context buffer would close most of this without
+> any architecture change.
 
-asyncio.run(stress_test("ws://localhost:8000/ws/v1/firewall", num_clients=50))
+### 3.5 Operating point — not yet calibrated
+
+At the shipped thresholds (0.85 / 0.70 / 0.55), over 800 dev calls:
+
+> **44.5% of genuine callers flagged** (9.2% escalated to `EMERGENCY`).
+> **7.0% of spoof calls missed.**
+
+Measured trade-off curve for the shipped aggregator:
+
+| Threshold | Genuine flagged | Spoofs missed |
+|---|---:|---:|
+| 1.000 | 1% | 69.8% |
+| 0.993 | 5% | 30.0% |
+| 0.966 | 10% | 20.8% |
+| 0.926 | 20% | 12.8% |
+| *0.768 (current)* | *44.5%* | *7.0%* |
+
+Two candidate explanations were tested and **rejected**:
+
+- *Non-speech chunks reset the threat counter.* A/B tested: 7.0% → 7.0%, 44.5% → 44.5%. Not a factor.
+- *The aggregator is suboptimal.* Five compared; the shipped median-of-3-worst scores 16.50% call EER versus 15.25% for the best alternative — already near-optimal.
+
+The thresholds themselves are the problem, and they were never derived from data.
+
+### 3.6 Degenerate inputs
+
+| Input | VAD | Score | Verdict |
+|---|---|---:|---|
+| Silence | not speech | 0.0000 | `GENUINE` |
+| White noise | not speech | 0.0000 | `GENUINE` |
+| DC offset | not speech | 0.0000 | `GENUINE` |
+| 1 kHz tone | not speech | 0.0000 | `GENUINE` |
+
+An earlier build scored silence at 1.0 — maximal threat. Fixed and test-covered.
+
+---
+
+## 4. Representation measurements
+
+Diagnostics on the feature front-end, using Fisher discriminant ratio (computed
+without fitting, so it cannot overfit) over 800 dev utterances.
+
+| Channel | std (train) | Fisher ratio |
+|---|---:|---:|
+| Log-Mel | 5.15 | **7.82** |
+| LFCC | 72.21 | 2.31 |
+
+Trained first-conv weights measured `‖W_mel‖/‖W_lfcc‖ = 0.954`, where ≈22.5
+would be required to offset the input-scale gap. Effective first-layer
+contribution was therefore **Log-Mel 4.1% / LFCC 95.9%** — the model was
+suppressing the channel carrying 3.4× more class information.
+
+| Representation into a random conv | Fisher | vs shipped |
+|---|---:|---:|
+| Fused, unnormalized | 3.10 | 1.00× |
+| Log-Mel alone | 5.68 | 1.83× |
+| **Per-channel normalized fusion** | **6.35** | **2.05×** |
+| Global per-row (CMVN-g) | 2.23 | 0.72× |
+| Per-utterance CMVN | 1.27 | 0.41× |
+
+The textbook normalization choices measured *worse* than doing nothing.
+
+**Sample-rate ceiling — measured, then falsified as a cause.** At 16 kHz,
+**51.2%** of Fisher discriminant energy lies in the 4–8 kHz band that the 8 kHz
+telephony premise discards. Naive 16 kHz measured *worse* overall (Fisher 3.59
+vs 7.82) because 64 mel bins spread over a doubled range halve low-band
+resolution, so the fair test required raising `n_mels` to 128 as well.
+
+**That fair test was run (`d62`) and the hypothesis lost.** 16 kHz + 128 mel
+bins + 2.4× parameters produced the best dev EER ever measured here — **1.92%**
+— and made unseen-attack EER **worse**, 24.90% → 29.93%. It scored *worse than
+chance* on four unseen neural-waveform attacks (A11 68.03%, A10 76.40%,
+A12 74.64%), all of which are among the most separable attacks in the eval set.
+
+The Fisher measurement above is therefore **accurate but not causal**: the
+discarded band is real information, and recovering it did not help, because the
+binding constraint is generalization across attack types rather than available
+bandwidth. Retained here rather than deleted so the reasoning chain stays
+auditable. See `DECISION.md` D7.1 and D7.3.
+
+---
+
+## 5. Training throughput
+
+| | |
+|---|---|
+| End-to-end pipeline | ~93 samples/s (8 CPU cores) |
+| Full epoch (train 25,380 + dev eval) | ~11 min |
+| 20-epoch run | ~4 hours |
+
+Full-scale CPU training is feasible; no subset is required.
+
+---
+
+## 6. Reproducing these numbers
+
+```bash
+venv/bin/python benchmark_latency.py                      # → results/latency_results.json
+venv/bin/python evaluate.py --weights weights/detect_synth.d42.pth
+venv/bin/python scripts/compute_feature_stats.py --data-dir <ASVspoof2019 LA root>
 ```
 
 ---
 
-## 6. Quantization Impact Analysis
+## 7. Not measured
 
-### 6.1 FP32 vs INT8 Comparison
+Stated explicitly so absence is not mistaken for a pass:
 
-| Metric | FP32 | INT8 | Delta |
-|---|---|---|---|
-| Model Size (disk) | 30 MB | 8 MB | -73% |
-| Inference Latency (CPU, p50) | 38ms | 22ms | -42% |
-| Inference Latency (CUDA, p50) | 12ms | 8ms | -33% |
-| Peak RAM | 180 MB | 45 MB | -75% |
-| EER (8kHz telephony) | 4.2% | 4.5% | +0.3% |
-| AUC-ROC | 0.978 | 0.974 | -0.004 |
-
-### 6.2 Quantization Verdict
-
-The INT8 quantized model is the **production default** because:
-- 0.3% EER increase is within acceptable tolerance
-- 42% CPU latency reduction is critical for the 50ms budget
-- 75% RAM reduction enables higher connection density per instance
-- Smaller model size reduces container image size and cold-start time
-
----
-
-## 7. Conditional Grad-CAM Compute Savings
-
-### 7.1 Cost Model
-
-| Scenario | % of Frames | Grad-CAM Cost | Amortized Cost |
-|---|---|---|---|
-| Normal traffic (>95% genuine) | 95% | 0ms (skipped) | 0ms |
-| Threat frame (score ≥ 0.75) | ~5% | 15ms | 0.75ms avg |
-| Without conditional gate | 100% | 15ms | 15ms avg |
-
-### 7.2 Compute Savings
-
-```
-Savings per frame (amortized) = 15ms - 0.75ms = 14.25ms
-Savings percentage = 14.25 / 15 × 100 = 95%
-```
-
-**The conditional Grad-CAM gate saves 95% of explainability compute overhead** compared to unconditional execution, while still providing full visual explanations for every frame that warrants investigation.
+- Concurrent-connection throughput and memory under load
+- End-to-end latency including network and browser capture
+- Cross-dataset generalization (In-the-Wild, ASVspoof 2021 DF)
+- Per-demographic accuracy (accent, age, gender)
+- Robustness under acoustic coupling (loudspeaker → room → microphone)
+- Adversarial robustness
+- Performance on synthesis systems released after 2019

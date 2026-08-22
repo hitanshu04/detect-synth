@@ -1,5 +1,18 @@
 # Detect-Synth — Testing Strategy & QA Protocol
 
+> ## ⚠️ Describes a test suite that was never built
+>
+> This document specified a test matrix (including INT8 quantization checks) that
+> did not exist when it was written. A real suite now exists — **7 files, 42
+> tests**, all runnable standalone without pytest — but it does not follow this
+> matrix, and the INT8 cases are obsolete.
+>
+> Actual suites: `test_preprocessing_skew` (4), `test_config_ssot` (6),
+> `test_model_lcnn` (7), `test_train_pipeline` (10), `test_evaluate` (5),
+> `test_augmentation` (4), `test_feature_norm` (6).
+> See [`../PROGRESS.md`](../PROGRESS.md) §2.
+
+
 > **Document Version:** 1.0.0
 > **Classification:** Internal — Engineering / QA
 > **Last Updated:** 2026-07-21

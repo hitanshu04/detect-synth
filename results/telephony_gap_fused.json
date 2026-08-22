@@ -1,0 +1,17 @@
+{
+  "weights": [
+    "weights/detect_synth.d42.pth",
+    "weights/detect_synth.d62.pth"
+  ],
+  "system": "fused_d42_d62",
+  "n_per_class": 300,
+  "conditions_eer_pct": {
+    "clean (16 kHz, no codec)": 18.333333333333336,
+    "8 kHz narrowband only": 23.0,
+    "G.711 mu-law codec only": 18.666666666666664,
+    "FULL TELEPHONY (8 kHz + G.711)": 23.0
+  },
+  "degradation_ratio": 1.2545454545454544,
+  "literature_ratio": 3.0,
+  "note": "Same utterances, same model, same scoring code; only the channel insult differs. Measures the deck's core claim."
+}

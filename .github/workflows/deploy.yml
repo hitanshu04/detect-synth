@@ -1,0 +1,143 @@
+name: DetectSynth CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+# WHY THIS FILE CHANGED (DECISION.md D5.10)
+#
+# The previous pipeline ran flake8 with --select=E9,F63,F7,F82 (syntax errors and
+# undefined names only), a frontend lint+build, and a docker-compose build. It
+# executed NONE of the 56 tests in tests/. So CI could not have caught a single
+# defect found in Phase 5 — not the feature-scale imbalance, not the
+# checkpoint/feature mismatch, not the client-capture aliasing. A pipeline that
+# builds but never asserts is a green checkmark with no meaning behind it.
+#
+# It also silently carried a real risk: development happens on Python 3.9.6 while
+# the Docker image targets 3.10, and nothing verified the code ran on both. The
+# matrix below closes that — the skew is now proven, not assumed.
+#
+# All sixteen suites are DATASET-FREE by design (synthetic signals, tempfiles), so
+# they run in CI without ASVspoof. That was a deliberate constraint when writing
+# them, and it is what makes this job possible.
+
+jobs:
+  # ── Correctness: the tests that actually assert behaviour ──────────────
+  tests:
+    name: tests (py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.9  = the version development actually runs on
+        # 3.10 = the version backend/Dockerfile ships
+        # Both must pass, or local and container have diverged.
+        python: ['3.9', '3.10']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Lint (real errors only)
+        run: |
+          pip install flake8
+          flake8 backend/ tests/ *.py --count \
+            --select=E9,F63,F7,F82 --show-source --statistics
+
+      - name: Run the full test suite
+        env:
+          MPLCONFIGDIR: /tmp/mplconfig
+        run: |
+          set -e
+          fail=0
+          # GLOB, never a hand-written list. The list form silently skipped
+          # any suite added after it was written: test_storage_and_limits.py
+          # existed, was never run, and CI still printed "All 16 suites
+          # passed". A pipeline that reports coverage it does not have is
+          # worse than one that reports none.
+          shopt -s nullglob
+          count=0
+          for f in tests/test_*.py; do
+            echo "──────── ${f} ────────"
+            python "${f}" || fail=1
+            count=$((count + 1))
+          done
+          if [ "$count" -eq 0 ]; then
+            echo "::error::No test suites found — the glob matched nothing"
+            exit 1
+          fi
+          if [ "$fail" -ne 0 ]; then
+            echo "::error::One or more test suites failed"
+            exit 1
+          fi
+          echo "All ${count} suites passed on Python ${{ matrix.python }}"
+
+  # ── Frontend: typecheck is the part that was missing ──────────────────
+  frontend:
+    name: frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          # Next.js 16 requires Node >=20.9 (package.json engines);
+          # frontend/Dockerfile already runs node:20-alpine. This pin was
+          # never updated to match and would fail CI on the first push.
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install
+        working-directory: ./frontend
+        run: npm ci
+
+      - name: Typecheck
+        working-directory: ./frontend
+        # The previous pipeline linted and built but never typechecked. `next
+        # build` can succeed while types are wrong; tsc is what actually proves
+        # the contract with the backend JSON schema still holds.
+        run: npx tsc --noEmit
+
+      - name: Lint
+        working-directory: ./frontend
+        run: npm run lint
+
+      - name: Build
+        working-directory: ./frontend
+        run: npm run build
+
+  # ── Images build from a clean checkout ────────────────────────────────
+  docker:
+    name: docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build images
+        # Separated from `tests` so a build failure is never mistaken for a
+        # correctness failure, and vice versa.
+        run: docker compose build
+
+# ── NOT covered here, stated so a green run is not over-read ────────────
+#
+#   • No EER regression gate. It needs the ASVspoof dataset (7.4 GB, licensed
+#     for research use), which is not available to CI. Accuracy is therefore
+#     verified manually via evaluate.py and recorded in results/*.json.
+#     Consequence: CI cannot catch an accuracy regression — only a behavioural
+#     one. That gap is real and is tracked in PROGRESS.md.
+#   • No end-to-end browser test. tests/test_client_capture.py pins the capture
+#     CONTRACT, but nothing drives a real AudioContext; that needs a headless
+#     browser harness.
+#   • No latency assertion. benchmark_latency.py is meaningful only on known
+#     hardware; a shared CI runner would produce numbers that vary run to run.

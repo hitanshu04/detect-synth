@@ -62,6 +62,34 @@ _DROPOUT_MAX_COUNT: int = 3
 _SNR_MIN_DB: float = 20.0
 _SNR_MAX_DB: float = 40.0
 
+# ─── Convolutive channel-coloration constants (stochastic, train-only) ─
+# DEFAULT-OFF at the code level (max_filters=0) so any caller without the
+# Config knobs keeps the original behavior. The trainer's Config turns these
+# ON (see DECISION.md D4.2). Rationale: the eval diagnosis showed the model
+# had MEMORIZED the spectral fingerprints of the 6 training attacks (A01–A06)
+# and so scored two unseen attacks (A07/A10) BELOW real voice. Randomly
+# re-coloring the spectrum every sample — a handful of random peaking-EQ
+# biquads — denies the model any fixed spectral shortcut, forcing it to key on
+# artifacts that survive an arbitrary channel. This is the RawBoost "linear
+# convolutive noise" idea, done with cheap CPU biquads and NO external data.
+_COLOR_MAX_FILTERS_DEFAULT: int = 0      # 0 = off (safe fallback)
+_COLOR_FREQ_MIN_HZ: float = 150.0
+_COLOR_FREQ_MAX_HZ: float = 3800.0       # < Nyquist(4k); telephony band
+_COLOR_GAIN_MAX_DB: float = 12.0         # random gain ∈ [-12, +12] dB per filter
+_COLOR_Q_MIN: float = 0.5
+_COLOR_Q_MAX: float = 2.0
+
+# ── Room reverb (acoustic coupling), train-only — DECISION.md D6.4 ──
+# RT60 range spans a small quiet office (~0.15 s) to a live meeting room
+# (~0.60 s), which brackets where a laptop demo actually happens. DRR spans a
+# close mic (+15 dB, mostly direct sound) to a phone propped a metre away
+# (0 dB, equal direct and reverberant energy) — the actual demo geometry.
+_REVERB_RT60_MIN_S: float = 0.15
+_REVERB_RT60_MAX_S: float = 0.60
+_REVERB_DRR_MIN_DB: float = 0.0
+_REVERB_DRR_MAX_DB: float = 15.0
+_REVERB_PROB_DEFAULT: float = 0.0    # 0 = OFF; opt-in, like every other lever
+
 
 # ═════════════════════════════════════════════════════════════════════
 # Primitive transforms (each single-responsibility, testable in isolation)
@@ -176,6 +204,70 @@ def preprocess_chunk(chunk: torch.Tensor, config) -> torch.Tensor:
     return torch.clamp(chunk, -1.0, 1.0)
 
 
+def preprocess_window(waveform: torch.Tensor, config) -> torch.Tensor:
+    """
+    Preprocess a MULTI-CHUNK context window (DECISION.md D6.1).
+
+    The model may look at more audio than one streaming frame:
+    CHUNK_DURATION_MS (500) is how often a verdict is emitted, MODEL_WINDOW_MS
+    is how much audio each verdict is based on. This builds the latter from the
+    former.
+
+    CRITICAL DESIGN CHOICE — chunk-wise, not whole-window.
+        Each CHUNK_SAMPLES slice goes through `preprocess_chunk` INDEPENDENTLY
+        and the results are concatenated. The alternative (RMS-normalising the
+        whole window at once) would make a sample's processed value depend on
+        audio up to 4 s away, which the live path cannot reproduce: it receives
+        500 ms at a time and must commit to each frame as it arrives.
+        Chunk-wise keeps train, live and file byte-identical — the Phase-1A
+        guarantee — and leaves `preprocess_chunk` itself completely unchanged.
+
+        It also preserves per-chunk loudness normalisation, so a quiet passage
+        inside a loud call is not scaled down into the noise floor.
+
+    Args:
+        waveform: 1-D float32 at config.SAMPLE_RATE, any length.
+        config:   Config (reads CHUNK_SAMPLES, MODEL_WINDOW_SAMPLES).
+
+    Returns:
+        1-D float32 of exactly config.MODEL_WINDOW_SAMPLES, left-padded with
+        silence if the input is shorter (a call that just started has no history).
+    """
+    if waveform.dim() == 2:
+        waveform = waveform.squeeze(0)
+
+    n_chunk = config.CHUNK_SAMPLES
+    n_window = getattr(config, "MODEL_WINDOW_SAMPLES", n_chunk)
+
+    # ── Short input: REPEAT-pad, never zero-pad (DECISION.md D6.1) ──
+    # Zero-padding a short utterance is a label shortcut, not a neutral filler.
+    # Measured on the train split at a 4 s window: 78.9% of bonafide but only
+    # 70.4% of spoof utterances are shorter than the window, so "how much
+    # silence was appended" correlates with the label. A model will happily
+    # learn that instead of synthesis artifacts — it trains fast and collapses
+    # on anything scored differently. (A 4 s zero-padded smoke run produced
+    # 82% EER: worse than chance, with training loss falling cleanly.)
+    #
+    # Tiling the signal to fill the window is the standard ASVspoof remedy: it
+    # removes the shortcut, keeps every frame real audio, and — critically —
+    # is identical on both sides, because the live path tiles its partial
+    # buffer the same way at the start of a call.
+    n = waveform.shape[-1]
+    if n == 0:
+        return torch.zeros(n_window, dtype=waveform.dtype)
+    if n < n_window:
+        reps = -(-n_window // n)                      # ceil division
+        waveform = waveform.repeat(reps)[:n_window]
+    else:
+        waveform = waveform[-n_window:]               # newest audio
+
+    pieces = [
+        preprocess_chunk(waveform[s:s + n_chunk], config)
+        for s in range(0, n_window, n_chunk)
+    ]
+    return torch.cat(pieces)[:n_window]
+
+
 def _apply_packet_dropout(waveform: torch.Tensor, sample_rate: int, generator=None) -> torch.Tensor:
     """Zero out 0–3 contiguous 10–50 ms slices (simulated packet loss)."""
     n_samples = waveform.shape[-1]
@@ -192,16 +284,142 @@ def _apply_packet_dropout(waveform: torch.Tensor, sample_rate: int, generator=No
     return out
 
 
-def _apply_noise(waveform: torch.Tensor, generator=None) -> torch.Tensor:
-    """Add white Gaussian noise at a random 20–40 dB SNR (scale-invariant)."""
+def _apply_noise(
+    waveform: torch.Tensor,
+    snr_min_db: float = _SNR_MIN_DB,
+    snr_max_db: float = _SNR_MAX_DB,
+    generator=None,
+) -> torch.Tensor:
+    """Add white Gaussian noise at a random SNR in [snr_min_db, snr_max_db] dB."""
     signal_power = torch.mean(waveform ** 2)
     if signal_power < 1e-8:
         return waveform  # silence — nothing to corrupt
-    snr_db = torch.rand(1, generator=generator).item() * (_SNR_MAX_DB - _SNR_MIN_DB) + _SNR_MIN_DB
+    snr_db = torch.rand(1, generator=generator).item() * (snr_max_db - snr_min_db) + snr_min_db
     snr_linear = 10 ** (snr_db / 10)
     noise_power = signal_power / snr_linear
     noise = torch.randn(waveform.shape, generator=generator) * torch.sqrt(noise_power)
     return waveform + noise
+
+
+def _apply_convolutive_coloration(
+    waveform: torch.Tensor,
+    sample_rate: int,
+    max_filters: int,
+    freq_min: float = _COLOR_FREQ_MIN_HZ,
+    freq_max: float = _COLOR_FREQ_MAX_HZ,
+    gain_max_db: float = _COLOR_GAIN_MAX_DB,
+    q_min: float = _COLOR_Q_MIN,
+    q_max: float = _COLOR_Q_MAX,
+    generator=None,
+) -> torch.Tensor:
+    """
+    Randomly re-color the spectrum with 1..max_filters peaking-EQ biquads.
+
+    Each biquad boosts/cuts a random frequency by a random gain — stacking a
+    few produces an arbitrary smooth channel/device transfer function. This is
+    the core generalization lever (DECISION.md D4.2): it removes any fixed
+    spectral fingerprint the model could memorize, so it must learn synthesis
+    artifacts that survive an unknown channel (the unseen-attack condition).
+
+    Peak-normalizes if the filtered signal exceeds [-1, 1] so the downstream
+    μ-law codec still receives a valid-range input (rms_normalize erases the
+    absolute gain afterwards anyway, so this is loss-free).
+    """
+    if max_filters < 1:
+        return waveform
+    n_filters = int(torch.randint(1, max_filters + 1, (1,), generator=generator).item())
+    out = waveform
+    nyquist = sample_rate / 2.0
+    hi = min(freq_max, 0.95 * nyquist)  # keep center strictly below Nyquist
+    for _ in range(n_filters):
+        u = torch.rand(3, generator=generator)
+        center = float(freq_min + u[0].item() * (hi - freq_min))
+        gain_db = float((u[1].item() * 2.0 - 1.0) * gain_max_db)   # [-gain, +gain]
+        q = float(q_min + u[2].item() * (q_max - q_min))
+        out = F_audio.equalizer_biquad(out, sample_rate, center, gain_db, q)
+    peak = out.abs().max()
+    if peak > 1.0:
+        out = out / peak
+    return out
+
+
+def _apply_room_reverb(
+    waveform: torch.Tensor,
+    sample_rate: int,
+    rt60_min_s: float = _REVERB_RT60_MIN_S,
+    rt60_max_s: float = _REVERB_RT60_MAX_S,
+    drr_min_db: float = _REVERB_DRR_MIN_DB,
+    drr_max_db: float = _REVERB_DRR_MAX_DB,
+    generator=None,
+) -> torch.Tensor:
+    """Convolve with a synthetic room impulse response (DECISION.md D6.4).
+
+    WHY THIS EXISTS — the measured demo failure.
+        The live demo plays a call through a phone speaker, across a room, into
+        a laptop mic. The model has only ever seen clean studio audio. Measured
+        on ASVspoof PA (real speech recorded through real speaker+room+mic
+        chains, 27 acoustic environments), that domain shift makes REAL HUMANS
+        get wrongly flagged far more often:
+
+            clean studio        coupled through a room
+            SUSPICIOUS   1.7%           21.7%
+            SYNTHETIC    0.0%           10.8%
+
+        A 13x rise in false alarms on genuine callers. This is a bigger threat
+        to the demo than the EER number, because it fires on the presenter.
+
+    METHOD — exponentially-decaying noise RIR.
+        A room impulse response is, to first order, a direct impulse followed by
+        a dense tail of reflections decaying exponentially at a rate set by
+        RT60 (the time to decay 60 dB). Gaussian noise shaped by exp(-6.91t/RT60)
+        reproduces that late-field statistic well, which is what matters here:
+        we need the model to become invariant to reverberant smearing, not to
+        model one specific room's early reflections.
+
+        DRR (direct-to-reverberant ratio) controls how far the "microphone"
+        sits from the source — low DRR = distant mic = more reverberant. Both
+        RT60 and DRR are randomised per utterance so no single room can be
+        memorised, the same principle that made D4.2's channel coloration work.
+
+    Deliberately synthetic rather than measured RIRs: ASVspoof PA ships
+    recordings, not impulse responses, and PA is reserved as the HELD-OUT test
+    of whether this simulation is realistic. Training on simulated coupling and
+    validating on real coupled audio is the only way to know the simulation
+    generalises rather than merely matching itself.
+    """
+    n = waveform.shape[-1]
+    if n < 2:
+        return waveform
+
+    u = torch.rand(2, generator=generator)
+    rt60 = float(rt60_min_s + u[0].item() * (rt60_max_s - rt60_min_s))
+    drr_db = float(drr_min_db + u[1].item() * (drr_max_db - drr_min_db))
+
+    # RIR length: 1.5x RT60 captures the audible tail without wasting compute.
+    ir_len = max(8, min(int(1.5 * rt60 * sample_rate), n))
+    t = torch.arange(ir_len, dtype=torch.float32) / sample_rate
+    decay = torch.exp(-6.91 * t / rt60)                 # -60 dB at t = RT60
+    tail = torch.randn(ir_len, generator=generator) * decay
+
+    # Direct path at index 0, scaled so direct/reverberant matches the target.
+    tail_energy = float(tail.pow(2).sum()) + 1e-12
+    direct_gain = float((10.0 ** (drr_db / 10.0)) * tail_energy) ** 0.5
+    rir = tail.clone()
+    rir[0] += direct_gain
+    rir = rir / (rir.abs().max() + 1e-12)
+
+    # 'full' convolution then trim to the original length, keeping alignment:
+    # the direct path sits at index 0, so the head of the result is the signal.
+    wet = torch.nn.functional.conv1d(
+        waveform.view(1, 1, -1),
+        rir.flip(0).view(1, 1, -1),
+        padding=ir_len - 1,
+    ).view(-1)[:n]
+
+    peak = wet.abs().max()
+    if peak > 1.0:                     # keep the downstream mu-law input valid
+        wet = wet / peak
+    return wet
 
 
 def augment_chunk(
@@ -216,8 +434,15 @@ def augment_chunk(
 
     Contains only regularizers whose effect survives downstream rms
     normalization:
+      - convolutive coloration (random channel/device transfer function)
       - packet dropout (temporal gaps)
       - additive noise (SNR is scale-invariant, so it survives rms)
+
+    Order = channel → packet loss → line noise (the physical signal chain).
+    Strength is Config-driven (D4.2); the getattr fallbacks reproduce the
+    original gentle behavior for any caller/test without those knobs:
+      - AUG_COLOR_MAX_FILTERS (default 0 = coloration OFF)
+      - AUG_SNR_MIN_DB / AUG_SNR_MAX_DB (default 20/40)
 
     Deliberately EXCLUDES:
       - μ-law  → lives in preprocess_chunk (deterministic, shared); doing it
@@ -227,15 +452,39 @@ def augment_chunk(
 
     Args:
         chunk:          1-D float32 waveform at config.SAMPLE_RATE.
-        config:         Config (reads SAMPLE_RATE).
+        config:         Config (reads SAMPLE_RATE + AUG_* knobs).
         enable_dropout: toggle packet dropout.
-        enable_noise:   toggle additive noise.
+        enable_noise:   toggle additive noise + coloration.
         generator:      optional torch.Generator for reproducible augmentation.
     """
     if chunk.dim() == 2:
         chunk = chunk.squeeze(0)
+
+    color_max_filters = int(getattr(config, "AUG_COLOR_MAX_FILTERS",
+                                    _COLOR_MAX_FILTERS_DEFAULT))
+    snr_min = float(getattr(config, "AUG_SNR_MIN_DB", _SNR_MIN_DB))
+    snr_max = float(getattr(config, "AUG_SNR_MAX_DB", _SNR_MAX_DB))
+    reverb_prob = float(getattr(config, "AUG_REVERB_PROB", _REVERB_PROB_DEFAULT))
+
+    # ── ROOM first: the physical signal chain is
+    #    source → ROOM → microphone/device → transmission → line noise.
+    # Reverb must precede coloration because a room acts on the sound before
+    # any device colours it; applying them in the wrong order would model a
+    # microphone's response being reverberated, which is not a thing.
+    # Applied probabilistically (not every sample) so the model still sees
+    # clean, close-mic'd audio too — a detector that ONLY works reverberated
+    # would trade one domain gap for another. See DECISION.md D6.4.
+    if (enable_noise and reverb_prob > 0.0
+            and float(torch.rand(1, generator=generator).item()) < reverb_prob):
+        chunk = _apply_room_reverb(chunk, config.SAMPLE_RATE, generator=generator)
+
+    # Channel: random spectral coloration (the unseen-attack lever, D4.2).
+    if enable_noise and color_max_filters >= 1:
+        chunk = _apply_convolutive_coloration(
+            chunk, config.SAMPLE_RATE, color_max_filters, generator=generator
+        )
     if enable_dropout:
         chunk = _apply_packet_dropout(chunk, config.SAMPLE_RATE, generator=generator)
     if enable_noise:
-        chunk = _apply_noise(chunk, generator=generator)
+        chunk = _apply_noise(chunk, snr_min, snr_max, generator=generator)
     return chunk

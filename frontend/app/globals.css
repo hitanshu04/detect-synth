@@ -1,0 +1,953 @@
+/* Detect-Synth console styles.
+   Dark, dense, monospace-for-numbers. Modelled on tools people actually keep
+   open all day — Grafana, Wireshark, a terminal — rather than on a landing
+   page. Decoration is deliberately absent: glow, blur and gradient carry no
+   information here, and on a screen that has to be read at a glance they
+   compete with the one thing that matters, which is the number. */
+
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap');
+
+/* ─── CSS Custom Properties (Design Tokens) ─────────────────── */
+:root {
+  /* Background Layers */
+  --bg-void: #030712;
+  --bg-deep: #0a0f1e;
+  --bg-surface: #111827;
+  --bg-elevated: #1a2332;
+  --bg-card: rgba(17, 24, 39, 0.7);
+
+  /* ONE accent. Three competing accents (cyan + blue + violet) is the reason
+     this read as generated rather than designed — a real console reserves
+     colour for state, and spends none of it on chrome. Amber/red/green below
+     are the only other hues, and each means exactly one thing. */
+  --accent: #2dd4a7;
+  --accent-dim: rgba(45, 212, 167, 0.12);
+
+  /* --accent-primary was referenced in the upload zone and NEVER DEFINED, so
+     its border and label silently fell back to inherited colour and the whole
+     panel rendered unstyled. Aliased rather than renamed at every call site. */
+  --accent-primary: var(--accent);
+
+  /* Kept as aliases so existing rules resolve; both now point at the one
+     accent instead of introducing a second and third hue. */
+  --accent-cyan: var(--accent);
+  --accent-cyan-dim: var(--accent-dim);
+  --accent-blue: var(--accent);
+  --accent-blue-dim: var(--accent-dim);
+
+  /* Threat Palette */
+  --threat-genuine: #10b981;
+  --threat-genuine-glow: rgba(16, 185, 129, 0.3);
+  --threat-suspicious: #f59e0b;
+  --threat-suspicious-glow: rgba(245, 158, 11, 0.3);
+  --threat-synthetic: #ef4444;
+  --threat-synthetic-glow: rgba(239, 68, 68, 0.3);
+  --threat-emergency: #dc2626;
+  --threat-emergency-glow: rgba(220, 38, 38, 0.5);
+
+  /* Text */
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+  --text-dim: #475569;
+
+  /* Borders */
+  --border-subtle: rgba(148, 163, 184, 0.08);
+  --border-active: rgba(6, 214, 160, 0.25);
+
+  /* Glass — blur reduced to near-nothing. Frosted panels stacked on frosted
+     panels are the single most recognisable "generated UI" signature, and the
+     effect costs GPU on every repaint for no legibility gain. */
+  --glass-bg: #0f1622;
+  --glass-border: rgba(148, 163, 184, 0.12);
+  --glass-blur: 0px;
+
+  /* Shadows — flat. Depth is carried by a 1px border and a background step,
+     the way a dense tool does it. Glow is kept ONLY for the emergency state,
+     where drawing the eye is the actual job. */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.5);
+  --shadow-md: 0 2px 6px rgba(0, 0, 0, 0.5);
+  --shadow-lg: 0 4px 16px rgba(0, 0, 0, 0.55);
+  --shadow-glow-cyan: none;
+  --shadow-glow-red: 0 0 24px rgba(220, 38, 38, 0.28);
+
+  /* Spacing */
+  --space-xs: 4px;
+  --space-sm: 8px;
+  --space-md: 16px;
+  --space-lg: 24px;
+  --space-xl: 32px;
+  --space-2xl: 48px;
+
+  /* Radii — tightened hard. 16-20px pills on every panel read as consumer
+     app; instruments have corners. Only the status dot stays round. */
+  --radius-sm: 2px;
+  --radius-md: 3px;
+  --radius-lg: 4px;
+  --radius-xl: 4px;
+  --radius-full: 9999px;
+
+  /* Typography */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Fira Code', monospace;
+}
+
+/* ─── Reset & Base ──────────────────────────────────────────── */
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body {
+  height: 100%;
+  overflow-x: hidden;
+  background: var(--bg-void);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* ─── Scrollbar ─────────────────────────────────────────────── */
+::-webkit-scrollbar {
+  width: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--text-dim);
+  border-radius: var(--radius-full);
+}
+
+/* ─── Layout ────────────────────────────────────────────────── */
+/* Flat ground. The two corner glows were pure atmosphere — they tinted the
+   threat colours they sat behind, which on this screen is actively harmful. */
+.dashboard {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  min-height: 100vh;
+  background: var(--bg-void);
+}
+
+/* ─── Header ────────────────────────────────────────────────── */
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-md) var(--space-xl);
+  border-bottom: 1px solid var(--border-subtle);
+  backdrop-filter: blur(var(--glass-blur));
+  background: var(--glass-bg);
+  position: sticky;
+  top: 0;
+  z-index: 100;
+}
+
+.header__brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+}
+
+/* A flat mark, not a gradient chip with an emoji in it. */
+.header__logo {
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  background: var(--accent-dim);
+  display: grid;
+  place-items: center;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+
+/* Gradient-clipped text was the loudest tell on the page. A product name is
+   not a decoration; it is set in the same ink as everything else. */
+.header__title {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.header__subtitle {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 400;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.header__status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+.status-badge {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: var(--radius-full);
+  font-size: 12px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  border: 1px solid var(--border-subtle);
+  background: var(--glass-bg);
+  backdrop-filter: blur(10px);
+}
+
+.status-badge--connected {
+  color: var(--threat-genuine);
+  border-color: rgba(16, 185, 129, 0.2);
+}
+
+.status-badge--disconnected {
+  color: var(--text-muted);
+}
+
+.status-badge--connecting {
+  color: var(--threat-suspicious);
+  border-color: rgba(245, 158, 11, 0.2);
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.status-dot--pulse {
+  animation: pulse 2s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 currentColor; }
+  50% { opacity: 0.7; box-shadow: 0 0 0 4px transparent; }
+}
+
+/* ─── Main Content Grid ─────────────────────────────────────── */
+.main-grid {
+  display: grid;
+  grid-template-columns: 1fr 340px;
+  gap: var(--space-md);
+  padding: 0 var(--space-lg) var(--space-lg);
+  margin-top: var(--space-md);
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* ─── Glass Card ────────────────────────────────────────────── */
+.card {
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-lg);
+  backdrop-filter: blur(var(--glass-blur));
+  box-shadow: var(--shadow-md);
+  overflow: hidden;
+  transition: border-color 0.3s ease, box-shadow 0.3s ease;
+}
+
+.card:hover {
+  border-color: var(--border-active);
+}
+
+.card__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-md) var(--space-lg);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+/* Sentence case, not SHOUTING TRACKED-OUT CAPS on every panel. Caps are kept
+   for the metric labels, where the strings are one or two words. */
+.card__title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-sm);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  color: var(--text-primary);
+}
+
+/* Secondary qualifier on a panel heading — the detail that would otherwise be
+   crammed into the title in parentheses. */
+.card__note {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--text-dim);
+}
+
+.card__body {
+  padding: var(--space-lg);
+}
+
+/* ─── Metrics Row ───────────────────────────────────────────── */
+.metrics-row {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: var(--space-md);
+}
+
+.metric-card {
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-md);
+  padding: var(--space-md) var(--space-lg);
+  backdrop-filter: blur(var(--glass-blur));
+  transition: transform 0.2s ease, border-color 0.3s ease;
+}
+
+.metric-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--border-active);
+}
+
+.metric-card__label {
+  font-size: 11px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+  margin-bottom: var(--space-xs);
+}
+
+.metric-card__value {
+  font-size: 24px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  line-height: 1.2;
+}
+
+.metric-card__value--genuine {
+  color: var(--threat-genuine);
+}
+
+.metric-card__value--suspicious {
+  color: var(--threat-suspicious);
+}
+
+.metric-card__value--synthetic {
+  color: var(--threat-synthetic);
+}
+
+.metric-card__value--emergency {
+  color: var(--threat-emergency);
+  text-shadow: 0 0 10px var(--threat-emergency-glow);
+}
+
+/* ─── Threat Gauge ──────────────────────────────────────────── */
+.gauge-container {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-xl) var(--space-lg);
+}
+
+.gauge-svg {
+  width: 200px;
+  height: 120px;
+}
+
+.gauge-track {
+  fill: none;
+  stroke: var(--bg-elevated);
+  stroke-width: 12;
+  stroke-linecap: round;
+}
+
+.gauge-fill {
+  fill: none;
+  stroke-width: 12;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.6s cubic-bezier(0.16, 1, 0.3, 1),
+              stroke 0.4s ease;
+  filter: drop-shadow(0 0 6px currentColor);
+}
+
+.gauge-score {
+  font-family: var(--font-mono);
+  font-size: 32px;
+  font-weight: 800;
+  fill: var(--text-primary);
+  text-anchor: middle;
+}
+
+.gauge-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  fill: var(--text-secondary);
+  text-anchor: middle;
+}
+
+/* ─── Verdict Badge ─────────────────────────────────────────── */
+.verdict-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  margin-top: var(--space-md);
+  border: 1px solid transparent;
+  transition: color 0.2s ease, background 0.2s ease, border-color 0.2s ease;
+}
+
+.verdict-badge--genuine {
+  color: var(--threat-genuine);
+  background: var(--threat-genuine-glow);
+  border-color: rgba(16, 185, 129, 0.3);
+}
+
+/* D7.19 — the evidence-hold state. Deliberately colourless: it must not read
+   as a clean bill of health (green) and must not read as an accusation
+   (amber/red). It is the console saying "still listening". */
+.verdict-badge--pending {
+  color: var(--text-dim);
+  background: rgba(148, 163, 184, 0.1);
+  border-color: rgba(148, 163, 184, 0.25);
+}
+
+.metric-card__value--pending {
+  color: var(--text-dim);
+}
+
+.verdict-badge--suspicious {
+  color: var(--threat-suspicious);
+  background: var(--threat-suspicious-glow);
+  border-color: rgba(245, 158, 11, 0.3);
+}
+
+.verdict-badge--synthetic {
+  color: var(--threat-synthetic);
+  background: var(--threat-synthetic-glow);
+  border-color: rgba(239, 68, 68, 0.3);
+  animation: threat-pulse 1.5s ease-in-out infinite;
+}
+
+.verdict-badge--emergency {
+  color: #fff;
+  background: var(--threat-emergency);
+  border-color: var(--threat-emergency);
+  animation: emergency-flash 0.6s ease-in-out infinite;
+}
+
+@keyframes threat-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 var(--threat-synthetic-glow); }
+  50% { box-shadow: 0 0 16px 4px var(--threat-synthetic-glow); }
+}
+
+@keyframes emergency-flash {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.7; }
+}
+
+/* ─── Waveform Canvas ───────────────────────────────────────── */
+.waveform-container {
+  width: 100%;
+  height: 140px;
+  position: relative;
+}
+
+.waveform-canvas {
+  width: 100%;
+  height: 100%;
+  border-radius: var(--radius-sm);
+}
+
+/* ─── Event Timeline ────────────────────────────────────────── */
+/* D7.12 — the timeline would not scroll.
+   It sits inside a `flex: 1; overflow: hidden` card, and a flex item's default
+   `min-height: auto` refuses to shrink below its content. The child therefore
+   grew past the card and its own overflow never engaged, so rows were clipped
+   with no scrollbar. `flex: 1 1 0; min-height: 0` is the fix; the fixed
+   max-height it had instead also fought the card's height. */
+.timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--space-sm);
+}
+
+/* Keep the scrollbar visible rather than overlay-only, so it is obvious the
+   region scrolls at all. */
+.timeline {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-subtle) transparent;
+}
+
+/* D7.12 — evidence progress under the gauge. */
+.evidence {
+  width: 100%;
+  margin-top: var(--space-md);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.evidence__bar {
+  width: 100%;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.evidence__fill {
+  height: 100%;
+  border-radius: 2px;
+  transition: width 0.4s ease, background 0.4s ease;
+}
+
+.evidence__label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+  text-align: center;
+  letter-spacing: 0.02em;
+}
+
+.timeline::-webkit-scrollbar {
+  width: 4px;
+}
+
+.timeline::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.timeline::-webkit-scrollbar-thumb {
+  background: var(--border-subtle);
+  border-radius: 2px;
+}
+
+.timeline-event {
+  display: grid;
+  grid-template-columns: 8px 1fr auto;
+  gap: var(--space-sm);
+  align-items: center;
+  padding: var(--space-sm) var(--space-md);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  background: transparent;
+  transition: background 0.2s ease;
+  animation: slide-in 0.3s ease-out;
+}
+
+.timeline-event:hover {
+  background: var(--bg-elevated);
+}
+
+@keyframes slide-in {
+  from { opacity: 0; transform: translateX(-8px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+.timeline-event__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.timeline-event__text {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.timeline-event__time {
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+/* ─── Grad-CAM Panel ────────────────────────────────────────── */
+.gradcam-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 160px;
+}
+
+.gradcam-image {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-glow-red);
+}
+
+.gradcam-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-sm);
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+/* ─── Control Bar ───────────────────────────────────────────── */
+.controls {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-md);
+  padding: var(--space-md) 0;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-sm);
+  padding: 10px 24px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-full);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  backdrop-filter: blur(10px);
+}
+
+.btn--primary {
+  background: var(--accent);
+  color: #04120d;
+  border: 1px solid var(--accent);
+}
+
+.btn--primary:hover {
+  /* A real control gives a small, believable response — not a lift and a glow. */
+  filter: brightness(1.08);
+}
+
+.btn--primary:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 0 30px rgba(6, 214, 160, 0.3);
+}
+
+.btn--primary:active {
+  transform: translateY(0);
+}
+
+.btn--danger {
+  background: rgba(239, 68, 68, 0.1);
+  color: var(--threat-synthetic);
+  border-color: rgba(239, 68, 68, 0.2);
+}
+
+.btn--danger:hover {
+  background: rgba(239, 68, 68, 0.2);
+  box-shadow: var(--shadow-glow-red);
+}
+
+.btn--ghost {
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.btn--ghost:hover {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+  transform: none !important;
+}
+
+/* ─── Sidebar (Right Panel) ─────────────────────────────────── */
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* ─── Empty State ───────────────────────────────────────────── */
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: var(--space-2xl);
+  gap: var(--space-md);
+  color: var(--text-dim);
+}
+
+.empty-state__title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.empty-state__desc {
+  font-size: 12px;
+  max-width: 260px;
+  line-height: 1.6;
+}
+
+/* ─── Responsive ────────────────────────────────────────────── */
+@media (max-width: 960px) {
+  .main-grid {
+    grid-template-columns: 1fr;
+    max-height: unset;
+    overflow: auto;
+  }
+  .sidebar {
+    grid-column: 1;
+    grid-row: auto;
+    max-height: unset;
+  }
+  .metrics-row {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .metrics-row {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .header {
+    flex-direction: column;
+    gap: var(--space-sm);
+  }
+}
+
+/* D7.15 — capture-quality strip under the gauge. Diagnostics, set apart from
+   the verdict so it is never mistaken for one. */
+.capture {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+  justify-content: center;
+  width: 100%;
+  margin-top: var(--space-md);
+  padding-top: var(--space-sm);
+  border-top: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.capture__k {
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.capture__v { color: var(--text-secondary); }
+
+.capture__hint {
+  color: var(--text-dim);
+  font-style: italic;
+}
+
+/* ─── Call History ──────────────────────────────────────────────
+   The audit trail panel (D8.4/D8.5). Styles live here rather than inline so
+   the row states — hover, open, focus — are expressible at all; a :hover
+   cannot be written in a style attribute, and this list is meant to be
+   clicked. */
+
+.history {
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.history::-webkit-scrollbar {
+  width: 6px;
+}
+
+.history::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.history::-webkit-scrollbar-thumb {
+  background: var(--border-subtle);
+  border-radius: 3px;
+}
+
+.history-item {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.history-item:last-child {
+  border-bottom: none;
+}
+
+.history-item--open {
+  background: rgba(148, 163, 184, 0.03);
+}
+
+/* A button, not a div with onClick — this is keyboard-reachable and
+   screen-reader-announced for free, and the row genuinely is an action. */
+.history-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  width: 100%;
+  padding: 9px var(--space-lg);
+  background: none;
+  border: none;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.history-row:hover {
+  background: rgba(148, 163, 184, 0.06);
+}
+
+.history-row:focus-visible {
+  outline: 1px solid var(--border-active);
+  outline-offset: -1px;
+}
+
+.history-row__dot {
+  font-size: 9px;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+
+.history-row__main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.history-row__label {
+  font-size: 11.5px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.history-row__meta {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-dim);
+}
+
+.history-row__score {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  flex: 0 0 auto;
+}
+
+.history-detail {
+  padding: 0 var(--space-lg) var(--space-md);
+}
+
+.history-detail__verdict {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  margin-bottom: var(--space-sm);
+}
+
+.history-detail__mode {
+  color: var(--text-dim);
+  font-size: 9.5px;
+}
+
+.history__trace {
+  display: block;
+  width: 100%;
+  height: 44px;
+  margin-bottom: var(--space-sm);
+}
+
+.history-detail__grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px var(--space-md);
+  margin: 0 0 var(--space-sm);
+}
+
+.history-detail__grid dt {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-dim);
+}
+
+.history-detail__grid dd {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.history-detail__evidence {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: var(--space-sm);
+}
+
+.history-detail__evidence-title {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-dim);
+  margin-bottom: 5px;
+}
+
+.history-evidence-row {
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  padding: 2px 0;
+}
+
+.history__note {
+  padding: var(--space-lg);
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--text-dim);
+}
+
+.history__note--tight {
+  padding: var(--space-sm) 0 0;
+}

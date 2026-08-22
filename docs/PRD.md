@@ -1,5 +1,16 @@
 # Detect-Synth — Product Requirement Document (PRD)
 
+> ## ⚠️ Contains unmet targets stated as specifications
+>
+> The performance figures here (EER ≤5%, ≤44 ms total, <2M parameters, <8 MB INT8)
+> are **product targets that were never met and in some cases never measured**.
+> Measured reality: **eval EER 24.90%** on unseen attacks, **P99 14.0 ms**
+> (better than the target), **242,177 parameters**, and INT8 was removed.
+>
+> Treat this file as historical product intent. Measured performance lives in
+> [`BENCHMARKS.md`](BENCHMARKS.md) and [`../PROGRESS.md`](../PROGRESS.md).
+
+
 > **Document Version:** 1.0.0
 > **Classification:** Internal — Engineering & Product
 > **Last Updated:** 2026-07-21

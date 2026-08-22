@@ -1,0 +1,101 @@
+{
+  "system": "fused_d42_d62_equal_weights",
+  "weights": [
+    0.5,
+    0.5
+  ],
+  "weight_basis": "UNTUNED equal weights. Dev-fitting chose 0.0/1.0 and LOST 5.03 points on eval (see results/fusion_d42_d62.json); dev ranks these two models backwards.",
+  "norm_mean": [
+    0.6285,
+    0.7271
+  ],
+  "norm_std": [
+    0.1886,
+    0.2116
+  ],
+  "norm_basis": "frozen from dev; deployable on a single live call (no batch statistics)",
+  "split": "ASVspoof2019 LA eval - 13 UNSEEN attacks A07-A19",
+  "n_utterances": 71237,
+  "eval_eer_pct": {
+    "d42_alone": 24.897613740630003,
+    "d62_alone": 29.926919664147082,
+    "fused": 20.259560502984648
+  },
+  "gain_points_vs_best_single": 4.638053237645355,
+  "gain_bootstrap_ci_95": [
+    4.257253836300262,
+    4.987649502039801
+  ],
+  "per_attack_eer_pct": {
+    "A07": {
+      "d42": 43.69482910271489,
+      "d62": 2.4854029068848913,
+      "fused": 7.384895110931819
+    },
+    "A08": {
+      "d42": 8.264296823100356,
+      "d62": 0.7333975790807865,
+      "fused": 1.5822299914754054
+    },
+    "A09": {
+      "d42": 2.111906020811527,
+      "d62": 0.2852101696425262,
+      "fused": 0.5059048260951737
+    },
+    "A10": {
+      "d42": 39.2129550083323,
+      "d62": 76.39549261575094,
+      "fused": 51.54488472979295
+    },
+    "A11": {
+      "d42": 19.431614662749947,
+      "d62": 68.03273406604472,
+      "fused": 26.08991029113395
+    },
+    "A12": {
+      "d42": 36.14015865545437,
+      "d62": 74.64348728794683,
+      "fused": 46.400926666052435
+    },
+    "A13": {
+      "d42": 16.847750029259206,
+      "d62": 17.132960198901735,
+      "fused": 10.481462667050703
+    },
+    "A14": {
+      "d42": 39.00923345858763,
+      "d62": 32.422251439926484,
+      "fused": 32.88741195607273
+    },
+    "A15": {
+      "d42": 23.18009117805175,
+      "d62": 62.654485152785625,
+      "fused": 30.8501964586261
+    },
+    "A16": {
+      "d42": 28.24256062189441,
+      "d62": 1.5245125748184865,
+      "fused": 4.278152544637927
+    },
+    "A17": {
+      "d42": 13.17058712368026,
+      "d62": 3.1950292827247297,
+      "fused": 4.458102891141638
+    },
+    "A18": {
+      "d42": 23.197064284759726,
+      "d62": 6.5292646020042335,
+      "fused": 9.439083715086433
+    },
+    "A19": {
+      "d42": 15.689936243981112,
+      "d62": 0.30218327635050896,
+      "fused": 1.9149825675998333
+    }
+  },
+  "recomputed_from": [
+    "results/eval_scores_d42.npz",
+    "results/eval_scores_d62.npz"
+  ],
+  "note": "Recomputed during the D7.11 audit: the 20.26% headline was quoted in code and slides but had no artifact. It reproduces exactly from the saved eval scores using the shipped constants."
+}

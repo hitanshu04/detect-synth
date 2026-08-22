@@ -1,0 +1,24 @@
+{
+  "fingerprint": "8be693ccab31",
+  "feature_config": {
+    "fingerprint": "8be693ccab31",
+    "sample_rate": 8000,
+    "n_fft": 512,
+    "hop_length": 128,
+    "n_mels": 64,
+    "n_lfcc": 40,
+    "apply_bandpass": false,
+    "apply_feature_norm": false,
+    "feature_norm_mean": [
+      -9.477798,
+      -13.308603
+    ],
+    "feature_norm_std": [
+      5.145808,
+      72.206482
+    ]
+  },
+  "note": "d42 \u2014 channel coloration (D4.2). eval 24.90% EER on unseen A07-A19.",
+  "backfilled": true,
+  "backfill_reason": "Trained before D5.1. Recorded retroactively so the D5.4 guard reports a precise MISMATCH rather than 'unknown' when loaded under D5.1 normalization."
+}

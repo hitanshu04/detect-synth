@@ -20,7 +20,7 @@ Pipeline:
         │    cues (>4kHz) are physically absent after codec compression.
         │
         └──► Channel Concatenation → [2, 64, 32]
-             Fused dual-domain "image" for EfficientNet-B0 CNN backbone.
+             Fused dual-domain "image" for the LCNN backbone.
 
 Design Rationale:
     Single-domain representations (Mel-only or MFCC-only) lose critical
@@ -43,6 +43,93 @@ import torch.nn.functional as F
 import torchaudio.transforms as T
 
 from backend.config import Config
+
+
+def spec_augment(
+    features: torch.Tensor,
+    config: Config,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Randomly blank frequency bands and time spans. TRAIN-ONLY (D7.1).
+
+    WHY THIS EXISTS — the one lever category with a track record here.
+    Four runs showed that adding capability (more information in d51, more
+    spectrum and parameters in d62) made unseen-attack EER WORSE, while the
+    only change that ever helped (d42's channel coloration) removed a
+    shortcut. d62 scored worse than chance on four unseen neural-waveform
+    attacks whose features are among the most separable in the eval set — the
+    information was there and the model was not using it. Denying reliance on
+    any fixed region is the direct counter-pressure.
+
+    THREE PROPERTIES THAT MATTER, each of which is easy to get wrong:
+
+    1. PER-SAMPLE, not per-batch. One mask reused across a batch collapses the
+       augmentation diversity to one draw per step, which is the difference
+       between regularisation and noise. Each sample gets independent masks.
+
+    2. MASKED TO THE PER-CHANNEL MEAN, not to zero. With D5.1 normalization on,
+       0.0 IS the mean, so the two agree — but under APPLY_FEATURE_NORM=False
+       zero is far outside the data range and a "mask" would inject a hard
+       synthetic edge, i.e. a brand-new shortcut. Using the mean makes this
+       correct in both regimes.
+
+    3. WIDTH DRAWN FROM [0, MAX], position uniform over the valid range. A
+       zero-width draw is a deliberate no-op, so the model still sees intact
+       examples and the augmentation degrades gracefully rather than always
+       destroying a fixed fraction of every input.
+
+    Args:
+        features:  [B, C, F, T] batch, or [C, F, T] single sample.
+        config:    supplies AUG_SPEC_* knobs.
+        generator: seeded RNG; training reproducibility depends on it.
+
+    Returns:
+        A new tensor of the same shape. The input is never modified in place —
+        the caller's feature cache (and any autograd graph) stays intact.
+    """
+    prob = float(config.AUG_SPEC_MASK_PROB)
+    if prob <= 0.0:
+        return features
+
+    squeezed = features.dim() == 3
+    if squeezed:
+        features = features.unsqueeze(0)
+
+    out = features.clone()
+    batch, _, n_freq, n_time = out.shape
+    dev = out.device
+
+    def _rand(n=1):
+        return torch.rand(n, generator=generator, device=dev)
+
+    def _randint(high: int) -> int:
+        """Uniform int in [0, high); high<=0 means nothing to place."""
+        if high <= 0:
+            return 0
+        return int(torch.randint(0, high, (1,), generator=generator, device=dev).item())
+
+    for b in range(batch):
+        if float(_rand().item()) >= prob:
+            continue
+
+        # Per-channel mean of THIS sample — the fill value (property 2).
+        fill = out[b].mean(dim=(1, 2), keepdim=True)  # [C, 1, 1]
+
+        for _ in range(int(config.AUG_SPEC_FREQ_MASK_COUNT)):
+            width = _randint(min(int(config.AUG_SPEC_FREQ_MASK_MAX), n_freq) + 1)
+            if width <= 0:
+                continue
+            start = _randint(n_freq - width + 1)
+            out[b, :, start:start + width, :] = fill
+
+        for _ in range(int(config.AUG_SPEC_TIME_MASK_COUNT)):
+            width = _randint(min(int(config.AUG_SPEC_TIME_MASK_MAX), n_time) + 1)
+            if width <= 0:
+                continue
+            start = _randint(n_time - width + 1)
+            out[b, :, :, start:start + width] = fill
+
+    return out.squeeze(0) if squeezed else out
 
 
 class TelephonyFeatureFusionEngine(nn.Module):
@@ -131,6 +218,31 @@ class TelephonyFeatureFusionEngine(nn.Module):
         # ─── Numerical Stability Constant ─────────────────────────
         # Prevents log(0) → -inf in Log-Mel computation
         self._log_eps: float = 1e-8
+
+        # ─── Per-Channel Normalization (DECISION.md D5.1) ─────────
+        # Log-Mel and LFCC leave torchaudio on incomparable scales (measured
+        # over the train split: std 5.15 vs 72.21). They then enter ONE shared
+        # Conv2d, so the larger-scale channel dominates the first layer. The
+        # trained d42 model did not compensate — Log-Mel supplied ~4% of
+        # layer-1 signal despite carrying 3.4× more class information
+        # (Fisher 7.82 vs 2.31). Standardizing each channel HERE, before the
+        # fused tensor reaches the conv, measured 2.05× more class information
+        # surviving to layer 1.
+        #
+        # These are FIXED constants from Config (train-split provenance), not
+        # per-utterance statistics — so training, live WebSocket and file upload
+        # apply a byte-identical transform and the Phase-1A skew proof holds.
+        # Registered as non-persistent buffers so .to(device) moves them but
+        # they never enter any model state_dict (Config stays the SSOT).
+        self._apply_norm: bool = bool(getattr(self.config, "APPLY_FEATURE_NORM", False))
+        _mean = torch.tensor(
+            getattr(self.config, "FEATURE_NORM_MEAN", (0.0, 0.0)), dtype=torch.float32
+        )
+        _std = torch.tensor(
+            getattr(self.config, "FEATURE_NORM_STD", (1.0, 1.0)), dtype=torch.float32
+        )
+        self.register_buffer("_norm_mean", _mean.view(-1, 1, 1), persistent=False)
+        self.register_buffer("_norm_std", _std.clamp_min(1e-8).view(-1, 1, 1), persistent=False)
 
     def _extract_log_mel(self, waveform: torch.Tensor) -> torch.Tensor:
         """
@@ -265,5 +377,13 @@ class TelephonyFeatureFusionEngine(nn.Module):
         # the CNN backbone learns spatial correlations between the
         # perceptual (Mel) and linear (LFCC) spectral views.
         fused = torch.cat([log_mel, lfcc], dim=0)  # [2, 64, 32]
+
+        # ─── Step 5: Per-Channel Normalization (D5.1) ──────────────
+        # Standardize each channel to ~zero-mean/unit-variance using FIXED
+        # train-split constants. Without this, LFCC's ~14× larger scale swamps
+        # Log-Mel inside the first Conv2d and the model never recovers — the
+        # single largest measured information loss in the pipeline.
+        if self._apply_norm:
+            fused = (fused - self._norm_mean) / self._norm_std
 
         return fused

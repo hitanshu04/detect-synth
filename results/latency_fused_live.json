@@ -1,0 +1,33 @@
+{
+  "measured": "end-to-end round-trip through the LIVE fused WebSocket (/ws/v1/firewall)",
+  "system": "fused d42+d62, wire 16 kHz, chunk 8000 samples (500 ms)",
+  "device": "cpu (Intel Mac, 4 physical / 8 logical)",
+  "realtime_budget_ms": 500.0,
+  "genuine_call": {
+    "clip": "backend/presets/human_caller.wav",
+    "n_chunks": 340,
+    "mean_ms": 43.84,
+    "p50_ms": 56.6,
+    "p90_ms": 65.85,
+    "p99_ms": 133.93,
+    "max_ms": 220.05,
+    "gradcam_chunks": 0,
+    "realtime_factor_at_p99": 3.73,
+    "note": "mean sits BELOW p50 because VAD-gated silence returns without scoring"
+  },
+  "deepfake_call_worst_case": {
+    "clip": "backend/presets/ai_deepfake_easy.wav",
+    "n_chunks": 360,
+    "mean_ms": 102.97,
+    "p50_ms": 127.08,
+    "p90_ms": 134.55,
+    "p99_ms": 150.65,
+    "max_ms": 241.74,
+    "gradcam_chunks": 232,
+    "realtime_factor_at_p99": 3.32,
+    "note": "Grad-CAM fires on 64% of chunks on a spoof call - it is threat-conditional, and a spoof call is all threat"
+  },
+  "supersedes": "results/latency_results.json",
+  "why_superseded": "latency_results.json was measured at chunk_samples=4000 with a SINGLE model (8 kHz config) and reports p99 14.02 ms score-only / 37.37 ms with Grad-CAM. The shipped system is FUSED at 16 kHz: two models, twice the samples. The slide figure of 24.93 ms p99 appears in no artifact and is ~6x optimistic against the measured fused path.",
+  "verdict": "REAL-TIME CONFIRMED: worst-case p99 150.65 ms against a 500 ms budget (3.3x headroom)."
+}

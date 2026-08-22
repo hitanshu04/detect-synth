@@ -1,5 +1,14 @@
 # Detect-Synth — WebSocket API Specification
 
+> ## ⚠️ Verify field values against `backend/config.py`
+>
+> The protocol shape is broadly correct, but threshold values quoted here may be
+> stale. `backend/config.py` is the single source of truth, and the server now
+> reports exactly the thresholds it applies (enforced by
+> `tests/test_config_ssot.py`). Applied values: EMERGENCY 0.85, SYNTHETIC 0.70,
+> SUSPICIOUS 0.55, Grad-CAM 0.75. `model_precision` reports `fp32`.
+
+
 > **Document Version:** 1.0.0
 > **Classification:** Internal — Engineering
 > **Last Updated:** 2026-07-21

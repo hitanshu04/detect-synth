@@ -1,5 +1,22 @@
 # Detect-Synth — System Architecture & Data Pipeline
 
+> ## ⚠️ Superseded in part — read this first
+>
+> Written before the current architecture. It describes an **EfficientNet-B0 +
+> dilated causal TCN** backbone. That design was removed: the flatten from an
+> `[8,4]` frequency×time grid into a 32-step "temporal" sequence is
+> frequency-major, so the TCN's causality guarded an ordering that did not
+> exist, and only 4 real time steps survived.
+>
+> The model is now an **LFCC-LCNN** (Max-Feature-Map), **242,177 parameters**.
+> The feature engine also now applies per-channel normalization.
+> Sections on INT8 quantization no longer apply — serving is FP32.
+>
+> Accurate now: [`../FLOW.md`](../FLOW.md) (execution flow),
+> [`../DECISION.md`](../DECISION.md) D2.1 and D5.1 (why the architecture and the
+> feature front-end changed), [`../PROGRESS.md`](../PROGRESS.md) §4.
+
+
 > **Document Version:** 1.0.0
 > **Classification:** Internal — Engineering
 > **Last Updated:** 2026-07-21

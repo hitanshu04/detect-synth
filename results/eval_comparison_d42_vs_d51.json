@@ -1,0 +1,105 @@
+{
+  "baseline": {
+    "weights": "weights/detect_synth.d42.pth",
+    "pooled_eer_pct": 24.8976
+  },
+  "candidate": {
+    "weights": "weights/detect_synth.d51.pth",
+    "pooled_eer_pct": 26.798
+  },
+  "pooled_delta_pts": 1.9004,
+  "pooled_ci_95": {
+    "baseline": [
+      24.499426960645124,
+      25.372431396551562
+    ],
+    "candidate": [
+      26.41743015690618,
+      27.274169849955555
+    ]
+  },
+  "bootstrap_resamples": 200,
+  "per_attack": [
+    {
+      "attack": "A18",
+      "baseline": 23.1971,
+      "candidate": 6.5123,
+      "delta_pts": -16.6848
+    },
+    {
+      "attack": "A13",
+      "baseline": 16.8478,
+      "candidate": 2.6416,
+      "delta_pts": -14.2062
+    },
+    {
+      "attack": "A16",
+      "baseline": 28.2426,
+      "candidate": 18.0531,
+      "delta_pts": -10.1895
+    },
+    {
+      "attack": "A19",
+      "baseline": 15.6899,
+      "candidate": 6.4953,
+      "delta_pts": -9.1946
+    },
+    {
+      "attack": "A17",
+      "baseline": 13.1706,
+      "candidate": 4.7603,
+      "delta_pts": -8.4103
+    },
+    {
+      "attack": "A14",
+      "baseline": 39.0092,
+      "candidate": 33.6785,
+      "delta_pts": -5.3307
+    },
+    {
+      "attack": "A07",
+      "baseline": 43.6948,
+      "candidate": 38.6833,
+      "delta_pts": -5.0115
+    },
+    {
+      "attack": "A09",
+      "baseline": 2.1119,
+      "candidate": 0.3837,
+      "delta_pts": -1.7282
+    },
+    {
+      "attack": "A08",
+      "baseline": 8.2643,
+      "candidate": 10.074,
+      "delta_pts": 1.8097
+    },
+    {
+      "attack": "A12",
+      "baseline": 36.1402,
+      "candidate": 42.9207,
+      "delta_pts": 6.7805
+    },
+    {
+      "attack": "A10",
+      "baseline": 39.213,
+      "candidate": 52.0915,
+      "delta_pts": 12.8785
+    },
+    {
+      "attack": "A15",
+      "baseline": 23.1801,
+      "candidate": 37.3863,
+      "delta_pts": 14.2062
+    },
+    {
+      "attack": "A11",
+      "baseline": 19.4316,
+      "candidate": 53.7043,
+      "delta_pts": 34.2727
+    }
+  ],
+  "n_improved": 8,
+  "n_regressed": 5,
+  "caveat": "Bootstrap resamples UTTERANCES only. It does not capture training variance across seeds, so 'disjoint intervals' means the difference is not explained by evaluation sampling \u2014 not that it reproduces across retrains."
+}

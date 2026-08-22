@@ -1,0 +1,44 @@
+{
+  "split": "eval",
+  "subset": "full",
+  "weights": "weights/detect_synth.d62.pth",
+  "n_utterances": 24844,
+  "n_bonafide": 2548,
+  "n_spoof": 22296,
+  "pooled_eval_eer_pct": 1.9236,
+  "pooled_threshold": 0.532459,
+  "scoring": "full_utterance_mean_500ms_windows",
+  "note": "EER on UNSEEN attacks A07\u2013A19; comparable to the dev headline because both use backend.train.score_utterances (D3.4/D4.1).",
+  "per_attack_eer": {
+    "A01": {
+      "eer_pct": 0.9419,
+      "n_spoof": 3716,
+      "threshold": 0.59221
+    },
+    "A02": {
+      "eer_pct": 1.1011,
+      "n_spoof": 3716,
+      "threshold": 0.582918
+    },
+    "A03": {
+      "eer_pct": 0.4777,
+      "n_spoof": 3716,
+      "threshold": 0.643791
+    },
+    "A04": {
+      "eer_pct": 3.4491,
+      "n_spoof": 3716,
+      "threshold": 0.457936
+    },
+    "A05": {
+      "eer_pct": 1.8042,
+      "n_spoof": 3716,
+      "threshold": 0.539155
+    },
+    "A06": {
+      "eer_pct": 1.8507,
+      "n_spoof": 3716,
+      "threshold": 0.536393
+    }
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "weights": "weights/detect_synth.d42.pth",
+  "feature_norm": false,
+  "n_calls": 800,
+  "budgets": {
+    "EMERGENCY": 0.02,
+    "SYNTHETIC": 0.1,
+    "SUSPICIOUS": 0.3
+  },
+  "shipped": {
+    "thresholds": {
+      "EMERGENCY": 0.85,
+      "SYNTHETIC": 0.7,
+      "SUSPICIOUS": 0.55
+    },
+    "result": {
+      "far_any": 0.045,
+      "far_suspicious_up": 0.045,
+      "far_synthetic_up": 0.02,
+      "far_emergency": 0.0,
+      "detect_any": 0.92,
+      "detect_synthetic_up": 0.83,
+      "detect_emergency": 0.0,
+      "miss": 0.08
+    }
+  },
+  "calibrated": {
+    "thresholds": {
+      "EMERGENCY": 0.3,
+      "SYNTHETIC": 0.3,
+      "SUSPICIOUS": 0.3
+    },
+    "result": {
+      "far_any": 0.0825,
+      "far_suspicious_up": 0.0825,
+      "far_synthetic_up": 0.025,
+      "far_emergency": 0.0075,
+      "detect_any": 0.9975,
+      "detect_synthetic_up": 0.8725,
+      "detect_emergency": 0.6975,
+      "miss": 0.0025
+    }
+  },
+  "note": "Replayed through backend.main.classify_verdict on frozen per-chunk scores; isolates the decision layer from the model. Calibrated on the DEV split \u2014 thresholds derived here are not validated on unseen attacks until re-measured on eval."
+}

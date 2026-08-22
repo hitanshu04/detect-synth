@@ -1,0 +1,26 @@
+{
+  "fingerprint": "de374af350df",
+  "feature_config": {
+    "fingerprint": "de374af350df",
+    "sample_rate": 16000,
+    "n_fft": 512,
+    "hop_length": 128,
+    "n_mels": 128,
+    "n_lfcc": 40,
+    "apply_bandpass": false,
+    "apply_feature_norm": true,
+    "feature_norm_mean": [
+      -9.477798,
+      -13.308603
+    ],
+    "feature_norm_std": [
+      5.145808,
+      72.206482
+    ]
+  },
+  "selection_eer_pct": 1.375,
+  "seed": 42,
+  "epochs": 20,
+  "parameters": 569857,
+  "note": "Load this checkpoint only with a matching feature fingerprint. backend.main.load_model compares it at startup and degrades /health on mismatch."
+}

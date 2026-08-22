@@ -1,5 +1,15 @@
 # Detect-Synth — Changelog
 
+> ## ⚠️ Stops before the work that matters
+>
+> This changelog ends at the initial scaffold and describes an
+> "EfficientNet-TCN hybrid" that no longer exists. Everything since — the
+> architecture replacement, real training, honest evaluation, and the feature
+> normalization fix — is recorded as ADRs in
+> [`../DECISION.md`](../DECISION.md) and summarised in
+> [`../PROGRESS.md`](../PROGRESS.md) §7.
+
+
 > All notable changes to this project will be documented in this file.
 > Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > Versioning adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).

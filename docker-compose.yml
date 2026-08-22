@@ -1,0 +1,94 @@
+# ═══════════════════════════════════════════════════════════════════
+# DetectSynth — local / single-host deployment
+#
+# WHY THIS FILE CHANGED (DECISION.md D8.1)
+#
+# `docker compose up` did not start the system this project describes. Seven
+# separate defects, each individually silent:
+#
+#   1. MODEL_CHECKPOINT_PATH pointed at weights/detect_synth.pth — a Phase-2
+#      checkpoint, not either fusion member.
+#   2. MODEL_PRECISION=int8, which backend/config.py states is NOT implemented
+#      (serving is FP32 by design; Grad-CAM needs a backward pass).
+#   3. FUSION_ENABLED was never set, so the container ran a SINGLE model at
+#      24.90% EER while every published figure for this project (20.26%) is
+#      the fused system. The container silently contradicted the results.
+#   4. The frontend was handed NEXT_PUBLIC_WEBSOCKET_URL; the code reads
+#      NEXT_PUBLIC_WS_URL. The variable was ignored entirely.
+#   5. NEXT_PUBLIC_API_URL was absent, so /config and /api/v1/analyze had no
+#      configured host at all.
+#   6. The URL used host `backend` — a Docker-internal name. The BROWSER
+#      resolves these URLs, not the container, and a browser cannot resolve
+#      `backend`. It must be a host-reachable address.
+#   7. Both NEXT_PUBLIC_* vars were passed as runtime `environment:`. Next.js
+#      inlines NEXT_PUBLIC_* at BUILD time, so runtime values cannot reach the
+#      bundle. They must be build args.
+#
+# Defects 4 and 6 happened to cancel: the wrong variable name meant the code
+# fell back to its localhost default, which worked. Correcting the name alone
+# would have BROKEN a working setup by activating the unreachable hostname.
+# ═══════════════════════════════════════════════════════════════════
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: detectsynth-backend
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./weights:/app/weights:ro
+      # SQLite lives on a named volume so call history survives `down`/`up`.
+      - detectsynth-data:/app/data
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8000
+      # ── The system this project actually documents ──────────────
+      - FUSION_ENABLED=1
+      - MODEL_PRECISION=fp32
+      # Fallback only: under fusion the served model comes from the wire-rate
+      # fusion member. This is what loads if fusion cannot be constructed.
+      - MODEL_CHECKPOINT_PATH=weights/detect_synth.d42.pth
+      - CHANNEL_PROFILE=corpus
+      - DB_PATH=/app/data/detectsynth.db
+      # Uncomment to require an API key on the inference endpoints.
+      # - API_KEY=change-me-before-exposing-this-publicly
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks:
+      - detectsynth-network
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      # BUILD args, not runtime env — see defect 7 above.
+      args:
+        # Host-reachable, because the browser resolves these — not the container.
+        NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:-ws://localhost:8000/ws/v1/firewall}
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    container_name: detectsynth-frontend
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+    networks:
+      - detectsynth-network
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+networks:
+  detectsynth-network:
+    driver: bridge
+
+volumes:
+  detectsynth-data:

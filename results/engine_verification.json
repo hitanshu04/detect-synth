@@ -1,0 +1,62 @@
+{
+  "weights": "weights/detect_synth.d42.pth",
+  "feature_norm": false,
+  "n_calls": 120,
+  "n_chunks": 542,
+  "seconds": 25.5,
+  "vad_pass_rate": 0.6835,
+  "chunk_level_eer_pct": 6.2781,
+  "utterance_level_eer_pct": 3.3333,
+  "streaming_cost_pts": 2.9447,
+  "score_distribution": {
+    "bonafide": {
+      "n": 252,
+      "p05": 0.0394,
+      "p50": 0.0827,
+      "mean": 0.128,
+      "p95": 0.2947
+    },
+    "spoof": {
+      "n": 290,
+      "p05": 0.2466,
+      "p50": 0.8264,
+      "mean": 0.737,
+      "p95": 0.836
+    }
+  },
+  "at_shipped_thresholds": {
+    "false_alarm_any": 0.0167,
+    "false_alarm_emergency": 0.0,
+    "spoof_missed": 0.0833
+  },
+  "verdicts_per_chunk": {
+    "GENUINE": 557,
+    "SYNTHETIC": 180,
+    "SUSPICIOUS": 56
+  },
+  "degenerate_inputs": {
+    "silence": {
+      "is_speech": false,
+      "raw_score": 0.0,
+      "verdict": "GENUINE"
+    },
+    "white_noise": {
+      "is_speech": false,
+      "raw_score": 0.0,
+      "verdict": "GENUINE"
+    },
+    "dc_offset": {
+      "is_speech": false,
+      "raw_score": 0.0,
+      "verdict": "GENUINE"
+    },
+    "tone_1khz": {
+      "is_speech": false,
+      "raw_score": 0.0,
+      "verdict": "GENUINE"
+    }
+  },
+  "degenerate_inputs_all_genuine": true,
+  "class_separation_p50": 0.7437,
+  "likely_feature_config_mismatch": false
+}

@@ -1,9 +1,26 @@
 # Detect-Synth — Deployment & Setup Guide
 
-> **Document Version:** 1.0.0
-> **Classification:** Internal — Engineering / DevOps
-> **Last Updated:** 2026-07-21
-> **Owner:** Detect-Synth Core Engineering
+> **Document Version:** 1.0.0 — ⚠️ **PARTIALLY OUT OF DATE**
+> **Last Updated:** 2026-07-21 · correction banner added 2026-08-14
+
+> ## ⚠️ Read before following this guide
+>
+> This document predates the current architecture. Known-wrong instructions:
+>
+> | This guide says | Reality |
+> |---|---|
+> | Load `weights/detect_synth_int8.pth` | **That file was deleted.** Following this yields a server running on random weights. Use `weights/detect_synth.d42.pth`. |
+> | `MODEL_PRECISION=int8` | INT8 was removed — it saved ~1% and Grad-CAM needs autograd. **Serving is FP32.** |
+> | `model.py` = "EfficientNet-TCN" | It is an **LFCC-LCNN**, 242,177 parameters. |
+> | "~1.8M param model" | **242,177 parameters**, 985 KB FP32. |
+> | Thresholds `0.98 / 0.92` | Applied values are `0.85 / 0.70 / 0.55`. See `backend/config.py` — it is the single source of truth. |
+> | "trains in 15–30 minutes" | ~4 hours for 20 epochs on 8 CPU cores. |
+>
+> Also unfixed: `frontend/Dockerfile` copies a `public/` directory that does not
+> exist, so the frontend image will fail to build.
+>
+> **Authoritative sources:** [`../PROGRESS.md`](../PROGRESS.md),
+> [`../DECISION.md`](../DECISION.md), [`../README.md`](../README.md).
 
 ---
 
@@ -52,7 +69,7 @@ DetectSynth/
 │   ├── __init__.py
 │   ├── config.py               # Hyperparameters & constants
 │   ├── features.py             # Dual-domain feature fusion engine
-│   ├── model.py                # EfficientNet-TCN neural architecture
+│   ├── model.py                # LFCC-LCNN (Max-Feature-Map) architecture
 │   ├── train.py                # Training loop with telephony augmentation
 │   └── main.py                 # FastAPI WebSocket server
 ├── frontend/                   # Next.js frontend application
@@ -176,8 +193,10 @@ PORT=8000
 LOG_LEVEL=info
 
 # ─── Model Configuration ───
-MODEL_CHECKPOINT_PATH=./weights/detect_synth_int8.pth
-MODEL_PRECISION=int8
+# CORRECTED 2026-08-14: detect_synth_int8.pth was DELETED (INT8 removed —
+# it saved ~1%, and Grad-CAM requires a backward pass). Serving is FP32.
+MODEL_CHECKPOINT_PATH=./weights/detect_synth.d42.pth
+MODEL_PRECISION=fp32
 SAMPLE_RATE=8000
 CHUNK_DURATION_MS=500
 
@@ -242,8 +261,8 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - MODEL_CHECKPOINT_PATH=./weights/detect_synth_int8.pth
-      - MODEL_PRECISION=int8
+      - MODEL_CHECKPOINT_PATH=./weights/detect_synth.d42.pth
+      - MODEL_PRECISION=fp32
       - LOG_LEVEL=info
       - MAX_CONNECTIONS=50
     volumes:
@@ -311,7 +330,7 @@ Detect-Synth's INT8 quantized model runs entirely on CPU within the ≤50ms late
 |---|---|---|
 | **Frontend (Next.js)** | [Vercel](https://vercel.com) (free forever) | Built by the Next.js team — zero-config GitHub deploy |
 | **Backend (FastAPI + WS)** | [Render.com](https://render.com) (free tier) | Supports WebSockets, Docker, persistent connections |
-| **Model Training** | [Google Colab](https://colab.research.google.com) (free T4 GPU) | ~1.8M param model trains in 15-30 minutes |
+| **Model Training** | [Google Colab](https://colab.research.google.com) (free T4 GPU) | 242K param model; ~4 h for 20 epochs on 8 CPU cores |
 | **Model Weights** | [Hugging Face Hub](https://huggingface.co) (free) | Upload `.pth`, download in backend at startup |
 
 **Total cost: ₹0**
@@ -331,7 +350,7 @@ vercel --prod
 2. Create a new **Web Service** on Render.com
 3. Set build command: `pip install -r requirements.txt`
 4. Set start command: `uvicorn backend.main:app --host 0.0.0.0 --port $PORT --workers 1`
-5. Set environment variable: `MODEL_CHECKPOINT_PATH=./weights/detect_synth_int8.pth`
+5. Set environment variable: `MODEL_CHECKPOINT_PATH=./weights/detect_synth.d42.pth`
 
 > **Note:** Render free tier spins down after 15 minutes of inactivity. First request after spin-down takes ~30 seconds to cold-start. For always-on, upgrade to the paid tier ($7/month).
 

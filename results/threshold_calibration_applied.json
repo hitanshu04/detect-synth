@@ -1,0 +1,27 @@
+{
+  "thresholds": {
+    "EMERGENCY": 0.995,
+    "SYNTHETIC": 0.88,
+    "SUSPICIOUS": 0.88
+  },
+  "before": {
+    "far_any": 0.408,
+    "far_suspicious_up": 0.408,
+    "far_synthetic_up": 0.232,
+    "far_emergency": 0.08,
+    "detect_any": 0.932,
+    "detect_synthetic_up": 0.856,
+    "detect_emergency": 0.684,
+    "miss": 0.068
+  },
+  "after": {
+    "far_any": 0.124,
+    "far_suspicious_up": 0.124,
+    "far_synthetic_up": 0.092,
+    "far_emergency": 0.02,
+    "detect_any": 0.816,
+    "detect_synthetic_up": 0.78,
+    "detect_emergency": 0.348,
+    "miss": 0.184
+  }
+}

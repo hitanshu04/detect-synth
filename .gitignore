@@ -10,14 +10,62 @@ __pycache__/
 *.so
 
 # Data and Weights
-weights/
+#
+# `weights/*` (not `weights/`) so the un-ignore rules below can match — git
+# never descends into an excluded DIRECTORY, so a `!` rule under `weights/`
+# would be unreachable.
+weights/*
 data/
 *.pth
 *.pt
 *.onnx
+
+# ── The two checkpoints the product actually loads ────────────────
+# 3.2 MB total, and without them a clone cannot start: FUSION_CHECKPOINTS
+# names exactly these two, and the server exits on a missing member. Every
+# other checkpoint in weights/ (41 MB of training history, resume states and
+# superseded runs) stays out — those are lab notes, not the product.
+# The `!*.pth` re-include is required because the blanket `*.pth` above would
+# otherwise re-exclude them by extension.
+!weights/detect_synth.d42.pth
+!weights/detect_synth.d62.pth
+!weights/detect_synth.d42.pth.meta.json
+!weights/detect_synth.d62.pth.meta.json
 
 # IDEs
 .idea/
 .vscode/
 *.swp
 .DS_Store
+
+# ── Node / Next.js build output ───────────────────────────────────
+# 436 MB and 202 MB respectively, and neither was listed here: a single
+# `git add -A` would have committed 638 MB of regenerable build output.
+node_modules/
+.next/
+out/
+next-env.d.ts
+
+# ── Runtime output ────────────────────────────────────────────────
+logs/
+*.log
+
+# ── Excluded from the public push, deliberately (2026-08-22) ──────
+# demo_recordings/: the author's own voice plus AI clones of it. A public
+# repo about voice cloning is exactly the wrong place for that to sit
+# permanently discoverable (forks/caches survive deletion).
+demo_recordings/
+
+# backend/presets/: ASVspoof 2019 LA-derived demo clips. Redistribution terms
+# were not checked before this repo went public, so they stay out until they
+# are. The product runs fully without them — they were only UI fixtures.
+backend/presets/
+
+# results/*.npz: 28 MB of raw eval score arrays, cited once in DECISION.md
+# and regenerable from evaluate.py. Keeps the first public push lean; add
+# back deliberately if the raw arrays are ever needed for citation.
+results/*.npz
+
+# Corrupted source file — will not open in PowerPoint, Python, or unzip.
+# Not something a portfolio repo should ship until replaced.
+Project Phase2-Review 0-Format-1.pptx

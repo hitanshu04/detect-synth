@@ -1,67 +1,62 @@
 """
-Detect-Synth — DetectSynthNet Neural Architecture
+Detect-Synth — DetectSynthNet Neural Architecture (LFCC-LCNN)
 
-Hybrid EfficientNet-B0 (CNN) + Dilated 1D Causal TCN classifier with
-conditional Grad-CAM explainability for real-time synthetic voice detection
-over telephony-grade audio.
+Light CNN (LCNN) with Max-Feature-Map (MFM) activation — the recognized
+ASVspoof anti-spoofing baseline — for real-time synthetic-voice detection over
+telephony-grade (8kHz) audio, with conditional Grad-CAM explainability.
 
-Architecture Overview:
+Why LCNN (see DECISION.md D2.1):
+    The fused feature tensor [2, 64, 32] is a genuine 2D freq×time "image".
+    A correct detector must reason over it *as* 2D. The prior design
+    (EfficientNet-B0 → reshape [256,8,4]→[256,32] → causal TCN) flattened the
+    8×4 freq×time grid into a fake 32-step "temporal" axis, so the TCN's
+    "causality" was meaningless (it mixed frequency and time into one line) and
+    EfficientNet's depthwise-separable convs are memory-bandwidth-bound (slow)
+    on CPU — the exact environment this project targets. LCNN keeps everything
+    2D, uses plain convs that vectorize well on CPU, and its MFM activation is a
+    learnable competitive feature selector that suppresses noise and highlights
+    the sparse, high-frequency artifacts vocoders leave behind.
 
-    Input: [batch, 2, 64, 32]  (Dual-domain fused spectrogram)
-           │
-           ▼
-    ┌─────────────────────────────────────────────┐
-    │  Modified EfficientNet-B0 Backbone           │
-    │  Conv1 reconfigured: 3→2 input channels      │
-    │  Truncated at Stage 3 for [8,4] spatial grid │
-    │  Output: [batch, 40, 8, 4]                   │
-    └─────────────┬───────────────────────────────┘
-                  │
-                  ▼
-    ┌─────────────────────────────────────────────┐
-    │  Spatial Projection Head                     │
-    │  Conv2d(40→128→256) with BN + GELU           │
-    │  Output: [batch, 256, 8, 4]                  │
-    │  ← Grad-CAM hooks attach HERE                │
-    └─────────────┬───────────────────────────────┘
-                  │
-                  ▼ Reshape: [batch, 256, 8×4] = [batch, 256, 32]
-    ┌─────────────────────────────────────────────┐
-    │  Dilated 1D Causal TCN                       │
-    │  Channel projection: 256→128                 │
-    │  3 residual blocks (dilations: 1, 2, 4)      │
-    │  Causal left-padding, GELU, Dropout          │
-    │  Global average pooling → [batch, 128]       │
-    └─────────────┬───────────────────────────────┘
-                  │
-                  ▼
-    ┌─────────────────────────────────────────────┐
-    │  Classification Head                         │
-    │  FC(128→64) → GELU → Dropout(0.3)            │
-    │  FC(64→1)   → Sigmoid                        │
-    │  Output: scalar [0.0 → 1.0]                  │
-    └─────────────────────────────────────────────┘
+Max-Feature-Map (MFM):
+    Given a conv output with 2N channels, split into two N-channel halves and
+    take the element-wise max → N channels. This is maxout with two pieces: a
+    per-position, per-channel competition that (a) halves dimensionality (tiny
+    model, less overfitting) and (b) acts as a data-driven feature selector,
+    keeping only the more strongly-activated of each channel pair.
 
-Design Decisions:
-    - EfficientNet-B0 truncated at Stage 3 because our input (64×32) is
-      much smaller than ImageNet (224×224). Going deeper would collapse
-      spatial dimensions below useful resolution.
-    - TCN chosen over LSTM/GRU for O(n) parallel computation and causal
-      padding guaranteeing no future-frame leakage in streaming mode.
-    - GELU activation (vs ReLU) provides smoother gradients and is
-      standard in modern transformer/attention-free architectures.
-    - Grad-CAM is an ISOLATED conditional function — it is NOT part of
-      the model's forward() pass. Backward hooks are only registered
-      when score >= 0.75, ensuring zero compute on clean frames.
+Architecture:
 
-Reference: docs/ARCHITECTURE.md §7 — Neural Architecture
-Reference: DETECT-SYNTH.docx §2.1 — QUANTIZED EFFICIENTNET-TCN HYBRID
+    Input: [B, 2, 64, 32]  (Log-Mel ⊕ LFCC fused image)
+      │
+      ▼  conv 5×5 → MFM → pool           [B, 48, 32, 16]
+      ▼  conv 1×1 → MFM (NIN)            [B, 48, 32, 16]
+      ▼  conv 3×3 → MFM → pool           [B, 64, 16,  8]
+      ▼  conv 1×1 → MFM (NIN)            [B, 64, 16,  8]
+      ▼  conv 3×3 → MFM   ← Grad-CAM     [B, 32, 16,  8]
+      ▼  pool                            [B, 32,  8,  4]
+      ▼  flatten → FC → MFM → BN → Drop  [B, 64]
+      ▼  FC → Sigmoid                    [B, 1]   score ∈ [0,1]
+
+Design decisions:
+    - 1×1 "network-in-network" MFM convs (between spatial 3×3 stages) let the
+      model recombine channels cheaply — standard in the LCNN baseline.
+    - BatchNorm after each MFM stabilizes training on the wide dynamic range of
+      log-spectral inputs.
+    - Output is Sigmoid (a probability), so training uses nn.BCELoss.
+    - Grad-CAM is an ISOLATED conditional function, NOT part of forward().
+      It targets the last spatial MFM (the highest-level freq×time feature map
+      before the head) and only runs when score ≥ threshold — zero cost on
+      clean frames. It needs a backward pass, which is why serving stays FP32.
+
+Reference: Lavrentyeva et al., "STC Antispoofing Systems for the ASVspoof2019
+Challenge" (LCNN + MFM baseline).
 """
 
 from __future__ import annotations
 
 import base64
 import io
+import logging
 from typing import Optional
 
 import matplotlib
@@ -70,283 +65,116 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.nn.functional as F
 from PIL import Image
-from torchvision.models import efficientnet_b0
 
 from backend.config import Config
 
 # Force non-interactive matplotlib backend for server-side rendering.
-# This prevents "Tcl_AsyncDelete: async handler deleted by the wrong thread"
-# errors when generating Grad-CAM heatmaps from async worker threads.
+# Prevents "Tcl_AsyncDelete: async handler deleted by the wrong thread" errors
+# when rendering Grad-CAM heatmaps from async worker threads.
 matplotlib.use("Agg")
 
+logger = logging.getLogger(__name__)
+
 
 # ═══════════════════════════════════════════════════════════════════
-# §1  CAUSAL CONVOLUTION PRIMITIVE
+# §1  MAX-FEATURE-MAP ACTIVATION
 # ═══════════════════════════════════════════════════════════════════
 
 
-class CausalConv1d(nn.Module):
+class MaxFeatureMap(nn.Module):
+    
     """
-    1D Causal Convolution with asymmetric left-only zero-padding.
+    Max-Feature-Map (MFM) activation — the defining primitive of the LCNN.
 
-    Standard Conv1d with symmetric padding allows each output timestep
-    to "see" future inputs — violating causality for streaming inference.
-    This module pads ONLY on the left side, ensuring each output position
-    depends exclusively on current and past input positions.
+    Splits the channel axis (dim=1) into two equal halves and returns their
+    element-wise maximum, mapping 2N channels → N. This is maxout with two
+    linear pieces: a learnable, per-position competition that halves the
+    representation while keeping the stronger response of each channel pair.
 
-    Padding calculation:
-        left_pad = (kernel_size - 1) × dilation
-        right_pad = 0
+    Works for BOTH conv maps [B, 2N, H, W] and FC vectors [B, 2N] because the
+    split is always along dim=1. The preceding layer (Conv2d or Linear) must
+    therefore emit an EVEN number of channels (2 × desired output width).
 
-    For kernel_size=3, dilation=4:
-        left_pad = (3-1) × 4 = 8
-        Receptive field per output: 9 timesteps into the past
-
-    Args:
-        in_channels:  Number of input channels.
-        out_channels: Number of output channels.
-        kernel_size:  Convolution kernel width.
-        dilation:     Dilation factor for exponential receptive field growth.
+    Why it matters for anti-spoofing:
+        Vocoder artifacts are sparse and localized in the spectrogram. MFM's
+        competitive max suppresses the flat, uninformative background and lets
+        channels specialize on the discriminative bins — a denoising feature
+        selector baked into the activation, not a separate module.
     """
-
-    def __init__(
-        self,
-        in_channels: int,
-        out_channels: int,
-        kernel_size: int,
-        dilation: int = 1,
-    ) -> None:
-        super().__init__()
-        self.left_padding = (kernel_size - 1) * dilation
-        self.conv = nn.Conv1d(
-            in_channels,
-            out_channels,
-            kernel_size,
-            dilation=dilation,
-            padding=0,  # We handle padding manually
-        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Args:
-            x: Input tensor of shape [batch, channels, seq_len].
-
-        Returns:
-            Causally convolved tensor of same shape [batch, out_channels, seq_len].
-        """
-        # F.pad format: (left, right) for last dimension
-        x_padded = F.pad(x, (self.left_padding, 0))
-        return self.conv(x_padded)
+        half_a, half_b = torch.chunk(x, 2, dim=1)
+        return torch.max(half_a, half_b)
 
 
-# ═══════════════════════════════════════════════════════════════════
-# §2  TCN RESIDUAL BLOCK
-# ═══════════════════════════════════════════════════════════════════
+class OCAngularLayer(nn.Module):
+    """One-class angular head: embedding → cos θ against a learnable centre.
 
+    Replaces `Linear(fc, 1) + Sigmoid` when LCNN_USE_OC_SOFTMAX is on (D7.3).
+    Holds a single direction `w` in embedding space. Both `w` and the incoming
+    embedding are L2-normalized, so the output is exactly the cosine of the
+    angle between them, bounded in [-1, 1] by construction.
 
-class TCNResidualBlock(nn.Module):
-    """
-    Single residual block of the Temporal Convolutional Network.
+    WHY AN ANGLE AND NOT A LOGIT. A logit head learns a separating hyperplane
+    between "the bonafide I saw" and "the 6 attacks I saw", and nothing
+    constrains where a 7th attack lands — it can fall on the bonafide side with
+    high confidence, which is precisely what d62 did (worse than chance on four
+    unseen attacks). An angular head learns a *centre* instead of a boundary:
+    training pulls genuine speech inside a tight cone around w and pushes spoof
+    outside a much wider one, so rejection is the default and an unseen attack
+    has to actively resemble bonafide to slip through.
 
-    Architecture:
-        Input ──┐
-                ├──► CausalConv1d → BN → GELU → Dropout
-                │                                  │
-                │    CausalConv1d → BN → GELU → Dropout
-                │                                  │
-                └──────── Residual Addition ◄───────┘
-                                  │
-                               Output
-
-    Each block applies TWO causal convolutions with the same dilation
-    factor, allowing the network to learn complex temporal patterns at
-    each dilation scale before the residual connection stabilizes
-    gradient flow.
-
-    The residual connection is identity (no 1×1 conv) because input
-    and output channel dimensions are equal within all blocks.
-
-    Args:
-        channels:    Number of input/output channels (must be equal).
-        kernel_size: Convolution kernel width.
-        dilation:    Dilation factor for this block's receptive field.
-        dropout:     Dropout probability after each activation.
+    IT REMOVES A PARAMETER. `Linear(fc, 1)` carries fc weights plus a bias;
+    this carries fc weights and no bias, because an offset has no meaning once
+    both vectors are normalized. That direction of travel matters here: every
+    change in this project that ADDED capability made unseen-attack EER worse.
     """
 
-    def __init__(
-        self,
-        channels: int,
-        kernel_size: int,
-        dilation: int,
-        dropout: float,
-    ) -> None:
+    def __init__(self, embedding_dim: int) -> None:
         super().__init__()
+        self.weight = nn.Parameter(torch.empty(embedding_dim))
+        # Same init family as the Linear it replaces; the scale is irrelevant
+        # after normalization, only the direction survives.
+        nn.init.normal_(self.weight, std=0.01)
 
-        self.causal_conv1 = CausalConv1d(channels, channels, kernel_size, dilation)
-        self.bn1 = nn.BatchNorm1d(channels)
-
-        self.causal_conv2 = CausalConv1d(channels, channels, kernel_size, dilation)
-        self.bn2 = nn.BatchNorm1d(channels)
-
-        self.activation = nn.GELU()
-        self.dropout = nn.Dropout(dropout)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Args:
-            x: Input tensor [batch, channels, seq_len].
-
-        Returns:
-            Output tensor [batch, channels, seq_len] with residual.
-        """
-        residual = x
-
-        out = self.causal_conv1(x)
-        out = self.bn1(out)
-        out = self.activation(out)
-        out = self.dropout(out)
-
-        out = self.causal_conv2(out)
-        out = self.bn2(out)
-        out = self.activation(out)
-        out = self.dropout(out)
-
-        # Residual connection — identity shortcut (no projection needed
-        # because in_channels == out_channels for all blocks)
-        return out + residual
+    def forward(self, embedding: torch.Tensor) -> torch.Tensor:
+        """[B, D] embedding → [B, 1] cosine similarity in [-1, 1]."""
+        w = F.normalize(self.weight, p=2, dim=0)          # [D]
+        e = F.normalize(embedding, p=2, dim=1)            # [B, D]
+        return (e @ w).unsqueeze(1)                       # [B, 1]
 
 
 # ═══════════════════════════════════════════════════════════════════
-# §3  TEMPORAL CONVOLUTIONAL NETWORK
-# ═══════════════════════════════════════════════════════════════════
-
-
-class TemporalConvNet(nn.Module):
-    """
-    Stack of dilated causal TCN residual blocks with input channel
-    projection and global temporal average pooling.
-
-    The TCN processes the CNN's spatial feature grid as a 1D temporal
-    sequence, capturing sequential dependencies across time-frequency
-    positions with an exponentially growing receptive field:
-
-        Block 0 (dilation=1): receptive field = 5 timesteps
-        Block 1 (dilation=2): receptive field = 13 timesteps
-        Block 2 (dilation=4): receptive field = 29 timesteps
-
-    For a 32-step sequence (from CNN's 8×4 spatial grid), the full
-    TCN receptive field (29 steps) covers ~91% of the sequence,
-    enabling near-global temporal context without attention overhead.
-
-    Args:
-        in_channels:  Input channel dimension (from CNN spatial features).
-        tcn_channels: Internal TCN channel width (output dimension).
-        kernel_size:  Causal convolution kernel width.
-        dilations:    Tuple of dilation factors, one per residual block.
-        dropout:      Dropout probability within each block.
-    """
-
-    def __init__(
-        self,
-        in_channels: int,
-        tcn_channels: int,
-        kernel_size: int,
-        dilations: tuple[int, ...],
-        dropout: float,
-    ) -> None:
-        super().__init__()
-
-        # Channel projection: match CNN output channels to TCN width
-        # Uses 1×1 convolution (pointwise) for efficient linear transform
-        self.input_projection = nn.Sequential(
-            nn.Conv1d(in_channels, tcn_channels, kernel_size=1, bias=False),
-            nn.BatchNorm1d(tcn_channels),
-            nn.GELU(),
-        )
-
-        # Stack of dilated residual blocks
-        self.blocks = nn.ModuleList([
-            TCNResidualBlock(
-                channels=tcn_channels,
-                kernel_size=kernel_size,
-                dilation=d,
-                dropout=dropout,
-            )
-            for d in dilations
-        ])
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Args:
-            x: Input tensor [batch, in_channels, seq_len].
-
-        Returns:
-            Temporal feature vector [batch, tcn_channels] after global
-            average pooling over the sequence dimension.
-        """
-        # Project input channels to TCN width
-        x = self.input_projection(x)  # [batch, tcn_channels, seq_len]
-
-        # Pass through dilated residual blocks
-        for block in self.blocks:
-            x = block(x)  # [batch, tcn_channels, seq_len]
-
-        # Global average pooling: collapse temporal dimension
-        # This aggregates information from all timesteps into a
-        # fixed-length vector regardless of input sequence length.
-        return x.mean(dim=-1)  # [batch, tcn_channels]
-
-
-# ═══════════════════════════════════════════════════════════════════
-# §4  DETECT-SYNTH MAIN CLASSIFIER
+# §2  DETECT-SYNTH LCNN CLASSIFIER
 # ═══════════════════════════════════════════════════════════════════
 
 
 class DetectSynthNet(nn.Module):
     """
-    Detect-Synth hybrid neural classifier for synthetic voice detection.
+    Detect-Synth LCNN classifier for synthetic-voice detection.
 
-    Combines a Modified EfficientNet-B0 CNN backbone for spatial vocoder
-    artifact detection with a Dilated 1D Causal TCN for temporal prosody
-    evaluation, followed by a classification head producing a scalar
-    synthetic probability score.
+    A Light CNN with Max-Feature-Map activation applied over the fused
+    dual-domain feature image [batch, 2, 64, 32] (Log-Mel ⊕ LFCC). The trunk
+    is a stack of {Conv2d → MFM → (pool) → BN} blocks interleaved with 1×1
+    network-in-network MFM convs; a small MFM fully-connected head produces a
+    scalar synthetic probability.
 
-    The model is designed for:
-        - Telephony-grade input (8kHz, dual-domain fused spectrograms)
-        - CPU-first inference with INT8 dynamic quantization support
-        - Streaming-compatible causal temporal processing
-        - Hardware-agnostic device execution (CUDA / MPS / CPU)
-
-    EfficientNet-B0 Modification:
-        The standard EfficientNet-B0 accepts 3-channel RGB images (224×224).
-        We modify it by:
-        1. Replacing the stem Conv2d input channels from 3 → 2
-           (matching our Log-Mel + LFCC dual-channel tensor)
-        2. Truncating the backbone at Stage 3 (features[0:4])
-           to preserve [8, 4] spatial resolution for our [64, 32] input
-           (going deeper would collapse spatial dims below useful resolution)
-        3. Adding a projection head (40 → 256 channels) to match the
-           SSOT-specified CNN output dimensionality
+    Contract (kept identical to the prior architecture so callers don't change):
+        - forward([B, 2, 64, 32]) → [B, 1] in [0, 1], ending in Sigmoid.
+        - `gradcam_target_layer` exposes the last spatial MFM (a [B,C,H,W] map).
+        - count_parameters() / count_parameters_by_component() for logging.
 
     Args:
         config: Configuration object. If None, uses default Config().
 
-    Input:
-        Tensor of shape [batch, 2, 64, 32] — dual-domain fused spectrogram
-        from TelephonyFeatureFusionEngine.
-
-    Output:
-        Tensor of shape [batch, 1] — synthetic probability score in [0.0, 1.0].
-        0.0 = Genuine speech, 1.0 = Synthetic speech.
-
     Example:
         >>> from backend.config import Config
-        >>> config = Config()
-        >>> model = DetectSynthNet(config).to(config.DEVICE).eval()
-        >>> features = torch.randn(1, 2, 64, 32, device=config.DEVICE)
+        >>> model = DetectSynthNet(Config()).eval()
+        >>> import torch
         >>> with torch.no_grad():
-        ...     score = model(features)
+        ...     score = model(torch.randn(1, 2, 64, 32))
         >>> score.shape
         torch.Size([1, 1])
         >>> 0.0 <= score.item() <= 1.0
@@ -357,178 +185,180 @@ class DetectSynthNet(nn.Module):
         super().__init__()
 
         self.config = config or Config()
+        c1 = self.config.LCNN_CH1   # 48
+        c2 = self.config.LCNN_CH2   # 64
+        c3 = self.config.LCNN_CH3   # 32
+        in_ch = self.config.FEATURE_CHANNELS  # 2
 
-        # ─── CNN Backbone: Truncated EfficientNet-B0 ──────────────
-        #
-        # We use features[0:4] of the standard EfficientNet-B0:
-        #   [0] Stem ConvBNAct:    [B, 2, 64, 32] → [B, 32, 32, 16]
-        #   [1] MBConv (stride=1): [B, 32, 32, 16] → [B, 16, 32, 16]
-        #   [2] MBConv (stride=2): [B, 16, 32, 16] → [B, 24, 16, 8]
-        #   [3] MBConv (stride=2): [B, 24, 16, 8]  → [B, 40, 8, 4]
-        #
-        # After 3 stride-2 operations: 64→32→16→8 (height), 32→16→8→4 (width)
-        # Spatial output: [8, 4] — matches SSOT specification exactly.
-        #
-        base_model = efficientnet_b0(weights=None)
-        backbone_layers = list(base_model.features[:4])
-
-        # Reconfigure stem Conv2d: 3 input channels → 2 input channels
-        # EfficientNet stem: Conv2d(3, 32, 3, stride=2, padding=1, bias=False)
-        original_stem_conv = backbone_layers[0][0]
-        backbone_layers[0][0] = nn.Conv2d(
-            in_channels=self.config.FEATURE_CHANNELS,  # 2 (Log-Mel + LFCC)
-            out_channels=original_stem_conv.out_channels,  # 32
-            kernel_size=original_stem_conv.kernel_size,  # (3, 3)
-            stride=original_stem_conv.stride,  # (2, 2)
-            padding=original_stem_conv.padding,  # (1, 1)
-            bias=False,  # BN follows — no bias needed
+        # ─── Spatial feature trunk ────────────────────────────────
+        # Each Conv2d emits 2× the post-MFM width; MaxFeatureMap halves it.
+        # Three 2×2 pools take 64×32 → 32×16 → 16×8 → 8×4.
+        # The MFM at index 15 (after the last 3×3 conv, before the final pool)
+        # is the Grad-CAM target: the highest-level freq×time feature map.
+        self.features = nn.Sequential(
+            nn.Conv2d(in_ch, 2 * c1, kernel_size=5, stride=1, padding=2),  # 0
+            MaxFeatureMap(),                                               # 1  → c1,64,32
+            nn.MaxPool2d(2, 2),                                            # 2  → c1,32,16
+            nn.BatchNorm2d(c1),                                            # 3
+            nn.Conv2d(c1, 2 * c1, kernel_size=1, stride=1, padding=0),     # 4  NIN
+            MaxFeatureMap(),                                              # 5  → c1,32,16
+            nn.BatchNorm2d(c1),                                           # 6
+            nn.Conv2d(c1, 2 * c2, kernel_size=3, stride=1, padding=1),    # 7
+            MaxFeatureMap(),                                              # 8  → c2,32,16
+            nn.MaxPool2d(2, 2),                                           # 9  → c2,16,8
+            nn.BatchNorm2d(c2),                                           # 10
+            nn.Conv2d(c2, 2 * c2, kernel_size=1, stride=1, padding=0),    # 11 NIN
+            MaxFeatureMap(),                                             # 12 → c2,16,8
+            nn.BatchNorm2d(c2),                                          # 13
+            nn.Conv2d(c2, 2 * c3, kernel_size=3, stride=1, padding=1),   # 14
+            MaxFeatureMap(),                                            # 15 → c3,16,8  ← Grad-CAM
+            nn.MaxPool2d(2, 2),                                         # 16 → c3,8,4
+            nn.BatchNorm2d(c3),                                         # 17
         )
 
-        self.backbone = nn.Sequential(*backbone_layers)
-        self._backbone_out_channels: int = 40  # EfficientNet-B0 Stage 3 output
+        # Index of the last spatial MFM — Grad-CAM hooks attach here.
+        self._gradcam_target_index: int = 15
 
-        # ─── Spatial Projection Head ──────────────────────────────
+        # ─── Optional length-agnostic pooling (DECISION.md D6.1) ──
+        # Plain flatten makes the head width scale LINEARLY with the input's
+        # time axis. At 500 ms (32 frames) the trunk emits [c3, 8, 4] → 1,024
+        # features; at a 4 s context window (~250 frames) it emits [c3, 8, 31] →
+        # ~7,900, inflating the first Linear ~8x and coupling the head to one
+        # exact window length. Any later change to the window then silently
+        # invalidates every checkpoint.
         #
-        # Projects backbone output from 40 → 256 channels via two
-        # pointwise (1×1) convolutions with intermediate GELU activation.
+        # Adaptive pooling decouples them: the trunk sees the whole window, the
+        # head sees a fixed grid. AVG and MAX are concatenated deliberately —
+        # average captures sustained spectral character, max preserves the
+        # sparse, localised transients vocoders leave behind. Average alone over
+        # a long window would smear exactly the evidence MFM exists to isolate.
         #
-        # The LAST Conv2d in this sequence is the Grad-CAM target layer.
-        # Grad-CAM hooks attach here to capture the highest-level spatial
-        # feature activations before they are reshaped for the TCN.
-        #
-        self.projection = nn.Sequential(
-            nn.Conv2d(
-                self._backbone_out_channels, 128,
-                kernel_size=1, bias=False,
-            ),
-            nn.BatchNorm2d(128),
-            nn.GELU(),
-            nn.Conv2d(
-                128, self.config.CNN_OUTPUT_CHANNELS,
-                kernel_size=1, bias=False,
-            ),  # ← Grad-CAM target (index 3)
-            nn.BatchNorm2d(self.config.CNN_OUTPUT_CHANNELS),
-            nn.GELU(),
+        # DEFAULT OFF: with LCNN_USE_ADAPTIVE_POOL=False the head is bit-for-bit
+        # the previous flatten, so d42/d51 checkpoints still load unchanged.
+        self._use_adaptive_pool: bool = bool(
+            getattr(self.config, "LCNN_USE_ADAPTIVE_POOL", False)
         )
+        if self._use_adaptive_pool:
+            pf = int(getattr(self.config, "LCNN_POOL_FREQ", 4))
+            pt = int(getattr(self.config, "LCNN_POOL_TIME", 4))
+            self.pool_avg = nn.AdaptiveAvgPool2d((pf, pt))
+            self.pool_max = nn.AdaptiveMaxPool2d((pf, pt))
+        else:
+            self.pool_avg = None
+            self.pool_max = None
 
-        # Store reference to Grad-CAM target layer for hook registration
-        self._gradcam_target_layer: nn.Module = self.projection[3]
+        # ─── Flatten width (computed, not hardcoded) ──────────────
+        # A dummy forward through the trunk makes the head robust to any
+        # config geometry change — no magic number to drift out of sync.
+        with torch.no_grad():
+            dummy = torch.zeros(
+                1, in_ch,
+                self.config.FEATURE_FREQ_BINS,   # 64
+                self.config.FEATURE_TIME_FRAMES,  # 32 @500ms, ~250 @4s
+            )
+            flat_dim = self._head_input(self.features(dummy)).shape[1]
 
-        # ─── Temporal Convolutional Network ───────────────────────
-        #
-        # The CNN output [batch, 256, 8, 4] is reshaped to a 1D sequence
-        # [batch, 256, 32] by flattening the spatial grid (8×4 = 32 steps).
-        # The TCN then processes this as a temporal sequence with dilated
-        # causal convolutions.
-        #
-        self.tcn = TemporalConvNet(
-            in_channels=self.config.CNN_OUTPUT_CHANNELS,  # 256
-            tcn_channels=self.config.TCN_CHANNELS,  # 128
-            kernel_size=self.config.TCN_KERNEL_SIZE,  # 3
-            dilations=self.config.TCN_DILATIONS,  # (1, 2, 4)
-            dropout=self.config.DROPOUT_RATE,  # 0.3
-        )
-
-        # ─── Classification Head ─────────────────────────────────
-        #
-        # Two-layer MLP with GELU activation and dropout for
-        # regularization, ending in Sigmoid for probability output.
-        #
-        self.classifier = nn.Sequential(
-            nn.Linear(self.config.TCN_CHANNELS, self.config.CLASSIFIER_HIDDEN),
-            nn.GELU(),
+        # ─── Classification head (MFM FC) ─────────────────────────
+        # Split into embedding + output stages so the one-class objective can
+        # reach the embedding (D7.3). Concatenated, the two stages are the exact
+        # module sequence the head has always had, in the same order — so the
+        # state_dict keys and shapes are unchanged and every existing
+        # checkpoint still loads with strict=True.
+        fc = self.config.LCNN_FC_DIM  # 64
+        self._use_oc_softmax = bool(self.config.LCNN_USE_OC_SOFTMAX)
+        embedding_stage = [
+            nn.Linear(flat_dim, 2 * fc),
+            MaxFeatureMap(),          # → fc
+            nn.BatchNorm1d(fc),
             nn.Dropout(self.config.DROPOUT_RATE),
-            nn.Linear(self.config.CLASSIFIER_HIDDEN, 1),
-            nn.Sigmoid(),
+        ]
+        output_stage = (
+            [OCAngularLayer(fc)] if self._use_oc_softmax
+            else [nn.Linear(fc, 1), nn.Sigmoid()]
         )
+        self.classifier = nn.Sequential(*embedding_stage, *output_stage)
+        self._embedding_depth = len(embedding_stage)
+
+    def _head_input(self, spatial: torch.Tensor) -> torch.Tensor:
+        """Trunk output → flat vector for the classifier.
+
+        Kept as one method so __init__'s dummy forward and forward() can never
+        disagree about the head's input width — the class of drift that a
+        hardcoded flat_dim invites.
+        """
+        if self._use_adaptive_pool:
+            return torch.cat(
+                [self.pool_avg(spatial), self.pool_max(spatial)], dim=1
+            ).flatten(1)
+        return spatial.flatten(1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
-        Forward pass through the complete CNN-TCN-Classifier pipeline.
+        [B, 2, F, T] → trunk → pool/flatten → head → [B, 1].
 
-        Data flow:
-            [B, 2, 64, 32] → CNN → [B, 256, 8, 4]
-                           → Reshape → [B, 256, 32]
-                           → TCN → [B, 128]
-                           → Classifier → [B, 1]
+        With adaptive pooling enabled the time axis T may be any length, so the
+        same weights serve a 500 ms chunk or a 4 s context window.
 
         Args:
-            x: Dual-domain feature tensor of shape [batch, 2, 64, 32].
+            x: Dual-domain feature tensor [batch, 2, FEATURE_FREQ_BINS, T].
 
         Returns:
-            Synthetic probability scores of shape [batch, 1].
-            Values in range [0.0, 1.0].
+            Synthetic scores [batch, 1] in [0.0, 1.0] — higher = more
+            synthetic, under BOTH objectives. The serving path (smoothing,
+            thresholds, verdicts) is therefore identical either way.
         """
-        batch_size = x.size(0)
+        spatial = self.features(x)              # [B, c3, F', T']
+        flat = self._head_input(spatial)        # [B, flat_dim]
+        out = self.classifier(flat)             # [B, 1]
+        if self._use_oc_softmax:
+            # cos θ ∈ [-1, 1], where +1 means "at the bonafide centre".
+            # (1 - cos)/2 maps that to [0, 1] with higher = more synthetic:
+            # order-preserving, so EER is mathematically unchanged, and it
+            # keeps one score convention across both objectives (D7.3).
+            # NOT a calibrated probability — thresholds are set empirically by
+            # calibrate_thresholds.py, which is how they were always derived.
+            out = (1.0 - out) * 0.5
+        return out
 
-        # ─── Stage 1: CNN Spatial Feature Extraction ──────────────
-        # [batch, 2, 64, 32] → [batch, 40, 8, 4]
-        spatial = self.backbone(x)
+    def forward_cos(self, x: torch.Tensor) -> torch.Tensor:
+        """[B, 2, F, T] → raw cos θ [B, 1]. One-class training only (D7.3).
 
-        # ─── Stage 2: Channel Projection ──────────────────────────
-        # [batch, 40, 8, 4] → [batch, 256, 8, 4]
-        spatial = self.projection(spatial)
-
-        # ─── Stage 3: Spatial → Temporal Reshape ──────────────────
-        # Flatten the [8, 4] spatial grid into a 32-step sequence.
-        # Each "timestep" corresponds to a spatial position in the
-        # spectrogram feature map. The TCN learns dependencies across
-        # these positions via dilated causal convolutions.
-        # [batch, 256, 8, 4] → [batch, 256, 32]
-        temporal_seq = spatial.reshape(
-            batch_size, self.config.CNN_OUTPUT_CHANNELS, -1
-        )
-
-        # ─── Stage 4: Temporal Processing ─────────────────────────
-        # [batch, 256, 32] → project → [batch, 128, 32] → pool → [batch, 128]
-        temporal_features = self.tcn(temporal_seq)
-
-        # ─── Stage 5: Classification ──────────────────────────────
-        # [batch, 128] → FC → GELU → Dropout → FC → Sigmoid → [batch, 1]
-        score = self.classifier(temporal_features)
-
-        return score
+        The OC-Softmax loss is defined on the angle itself, and forward()
+        applies a monotone remap on top of it. Training on the remapped value
+        would silently change both margins and the effective scale, so the loss
+        is given the untouched cosine.
+        """
+        if not self._use_oc_softmax:
+            raise RuntimeError(
+                "forward_cos() requires LCNN_USE_OC_SOFTMAX=True; this model "
+                "was built with the sigmoid head, whose output is a "
+                "probability, not an angle."
+            )
+        spatial = self.features(x)
+        flat = self._head_input(spatial)
+        return self.classifier(flat)
 
     @property
     def gradcam_target_layer(self) -> nn.Module:
         """
-        Returns the convolutional layer targeted by Grad-CAM hooks.
-
-        This is the last Conv2d in the spatial projection head —
-        the highest-level spatial feature representation before
-        temporal processing. Grad-CAM visualizes which spatial
-        regions (time-frequency bins) most influenced the model's
-        synthetic detection decision.
+        The convolutional-stage activation targeted by Grad-CAM: the last
+        spatial MFM, i.e. the highest-level freq×time feature map before the
+        fully-connected head. Grad-CAM visualizes which time-frequency bins
+        most increased the synthetic score.
         """
-        return self._gradcam_target_layer
+        return self.features[self._gradcam_target_index]
 
     def count_parameters(self) -> int:
-        """
-        Count total trainable parameters in the model.
-
-        Returns:
-            Integer count of all parameters with requires_grad=True.
-        """
+        """Total trainable parameter count."""
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
 
     def count_parameters_by_component(self) -> dict[str, int]:
-        """
-        Count trainable parameters broken down by major component.
-
-        Returns:
-            Dictionary mapping component name → parameter count.
-        """
+        """Trainable parameter count broken down by component."""
         components = {
-            "backbone (EfficientNet-B0 truncated)": sum(
-                p.numel() for p in self.backbone.parameters() if p.requires_grad
+            "features (LCNN trunk)": sum(
+                p.numel() for p in self.features.parameters() if p.requires_grad
             ),
-            "projection (spatial head)": sum(
-                p.numel() for p in self.projection.parameters() if p.requires_grad
-            ),
-            "tcn (temporal conv net)": sum(
-                p.numel() for p in self.tcn.parameters() if p.requires_grad
-            ),
-            "classifier (FC head)": sum(
+            "classifier (MFM FC head)": sum(
                 p.numel() for p in self.classifier.parameters() if p.requires_grad
             ),
         }
@@ -537,8 +367,100 @@ class DetectSynthNet(nn.Module):
 
 
 # ═══════════════════════════════════════════════════════════════════
-# §5  CONDITIONAL GRAD-CAM EXPLAINABILITY
+# §3  CONDITIONAL GRAD-CAM EXPLAINABILITY
 # ═══════════════════════════════════════════════════════════════════
+
+
+def gradcam_cells(
+    model: DetectSynthNet,
+    input_tensor: torch.Tensor,
+) -> Optional[dict]:
+    """
+    The Grad-CAM map as NUMBERS, at the resolution it is actually computed at.
+
+    D7.20 — WHY THIS EXISTS ALONGSIDE THE PNG. conditional_gradcam() renders
+    the map by bilinear-upsampling it, applying the JET colormap, and emitting
+    a 32x64 PNG, which the browser then stretches to roughly 1380px wide. But
+    the map the network actually produces is the spatial extent of the last
+    conv stage — measured 32x15, i.e. 480 numbers. So the image on screen is
+    480 real values smoothed across ~3.8 million pixels, a ~40x upscale in
+    each direction, and it reads as a lava lamp: continuous, organic, and
+    suggesting a precision the model does not have.
+
+    (The docstring on gradcam_target_layer says 16x8. That is stale — the
+    shape depends on which fusion member Grad-CAM is attributed to, and the
+    16 kHz member yields 32x15. Never hardcode it; read `rows`/`cols`.)
+
+    That is not a rendering bug to fix with sharper interpolation; the blur is
+    an honest consequence of upscaling. The fix is to stop upscaling and show
+    the 128 cells as cells — a discrete grid over (frequency x time), which is
+    what the quantity IS. A viewer can then see both the evidence and its true
+    resolution, and cannot mistake smoothing for detail.
+
+    Returns {"grid": [[float]], "rows": H, "cols": W} with values in [0, 1],
+    row 0 = highest frequency band (so it renders like a spectrogram), or None
+    if the backward pass fails.
+    """
+    cam = _compute_cam(model, input_tensor)
+    if cam is None:
+        return None
+    # Row 0 must be the HIGH-frequency band: spectrograms are read with
+    # frequency increasing upward, and vocoder artifacts live up top. The conv
+    # map comes out with row 0 = low, so flip once, here, rather than leaving
+    # every consumer to remember.
+    grid = cam[::-1, :]
+    return {
+        "grid": [[round(float(v), 4) for v in row] for row in grid],
+        "rows": int(grid.shape[0]),
+        "cols": int(grid.shape[1]),
+    }
+
+
+def _compute_cam(
+    model: DetectSynthNet,
+    input_tensor: torch.Tensor,
+) -> "Optional[np.ndarray]":
+    """Shared Grad-CAM core: returns the normalized [H, W] map, or None."""
+    activations: dict[str, torch.Tensor] = {}
+    gradients: dict[str, torch.Tensor] = {}
+    target_layer = model.gradcam_target_layer
+
+    def save_activation(module, inp, output):
+        activations["value"] = output.detach()
+
+    def save_gradient(module, grad_input, grad_output):
+        gradients["value"] = grad_output[0].detach()
+
+    fwd_hook = target_layer.register_forward_hook(save_activation)
+    bwd_hook = target_layer.register_full_backward_hook(save_gradient)
+    try:
+        grad_input = input_tensor.detach().clone().requires_grad_(True)
+        output = model(grad_input)
+        model.zero_grad()
+        output.backward()
+
+        grads = gradients["value"]
+        acts = activations["value"]
+        weights = grads.mean(dim=[2, 3], keepdim=True)
+        cam = F.relu((weights * acts).sum(dim=1, keepdim=True))
+
+        cam_min, cam_max = cam.min(), cam.max()
+        if (cam_max - cam_min) > 1e-8:
+            cam = (cam - cam_min) / (cam_max - cam_min)
+        else:
+            cam = torch.zeros_like(cam)
+        return cam.squeeze().cpu().numpy()
+    except Exception:
+        # Same reasoning as conditional_gradcam's handler: never crash
+        # inference, never fail silently.
+        logger.warning(
+            "Grad-CAM computation failed; explainability is degraded.",
+            exc_info=True,
+        )
+        return None
+    finally:
+        fwd_hook.remove()
+        bwd_hook.remove()
 
 
 def conditional_gradcam(
@@ -548,53 +470,37 @@ def conditional_gradcam(
     threshold: float = 0.75,
 ) -> Optional[str]:
     """
-    Generate a Grad-CAM heatmap ONLY when the threat score exceeds
-    the threshold. Returns a base64-encoded PNG string or None.
+    Generate a Grad-CAM heatmap ONLY when the threat score exceeds the
+    threshold. Returns a base64-encoded PNG string, or None.
 
-    This function is ISOLATED from the model's forward() pass.
-    During normal inference, the model runs under torch.no_grad()
-    for maximum speed. Grad-CAM is a SEPARATE, conditional post-process
-    that re-runs the forward pass WITH gradient tracking only when
-    a threat frame is detected.
+    This function is ISOLATED from forward(). Normal inference runs under
+    torch.no_grad() for speed; Grad-CAM is a SEPARATE, conditional post-process
+    that re-runs the forward pass WITH gradient tracking only on threat frames.
+    Because it needs a backward pass, the served model must stay FP32 (a reason
+    INT8 is not used — see DECISION.md).
 
-    Compute savings (from docs/BENCHMARKS.md §7):
-        - Normal traffic (>95% genuine): 0ms (function returns None immediately)
-        - Threat frame (score ≥ 0.75):   ~15ms (backward + heatmap render)
-        - Amortized savings:             95% of explainability compute eliminated
-
-    Grad-CAM Algorithm:
-        1. Register forward hook on target conv layer → save activations
-        2. Register backward hook on target conv layer → save gradients
-        3. Forward pass with gradient tracking → get output score
-        4. Backward pass → propagate gradients to target layer
-        5. Compute channel-wise mean of gradients → importance weights
-        6. Weighted sum of activation maps → ReLU → normalize to [0, 1]
-        7. Resize to spectrogram dimensions → apply JET colormap
-        8. Encode as base64 PNG for WebSocket transmission
+    Grad-CAM algorithm:
+        1. Forward hook on the target layer → save activations.
+        2. Backward hook on the target layer → save gradients.
+        3. Forward with grad → score; backward → gradients at the target.
+        4. Channel-wise mean of gradients → importance weights.
+        5. Weighted sum of activation maps → ReLU → normalize to [0, 1].
+        6. Resize to the spectrogram grid → JET colormap → base64 PNG.
 
     Args:
-        model:        The DetectSynthNet model instance (must be in eval mode).
-        input_tensor: Feature tensor of shape [1, 2, 64, 32].
-                      Must be on the same device as the model.
-        score:        The raw synthetic probability score from the model's
-                      forward pass (already computed under torch.no_grad).
-        threshold:    Minimum score to trigger Grad-CAM computation.
-                      Default: 0.75 (from Config.GRADCAM_THRESHOLD).
+        model:        DetectSynthNet in eval mode.
+        input_tensor: Feature tensor [1, 2, 64, 32] on the model's device.
+        score:        Raw synthetic probability from the no-grad forward pass.
+        threshold:    Minimum score to trigger Grad-CAM (Config.GRADCAM_THRESHOLD).
 
     Returns:
-        Base64-encoded PNG string of the heatmap overlay, or None if
-        score < threshold.
-
-    Note:
-        This function temporarily enables gradient tracking for the
-        backward pass. All hooks are cleaned up in a finally block
-        to prevent memory leaks even if an exception occurs.
+        Base64 PNG heatmap string, or None if score < threshold.
     """
-    # ─── Conditional Gate: Zero compute on clean frames ───────────
+    # ─── Conditional gate: zero compute on clean frames ───────────
     if score < threshold:
         return None
 
-    # ─── Hook Storage ─────────────────────────────────────────────
+    # ─── Hook storage ─────────────────────────────────────────────
     activations: dict[str, torch.Tensor] = {}
     gradients: dict[str, torch.Tensor] = {}
 
@@ -602,10 +508,10 @@ def conditional_gradcam(
 
     def save_activation(
         module: nn.Module,
-        input: tuple[torch.Tensor, ...],
+        inp: tuple[torch.Tensor, ...],
         output: torch.Tensor,
     ) -> None:
-        """Forward hook: capture feature map activations."""
+        """Forward hook: capture feature-map activations."""
         activations["value"] = output.detach()
 
     def save_gradient(
@@ -613,40 +519,33 @@ def conditional_gradcam(
         grad_input: tuple[torch.Tensor | None, ...],
         grad_output: tuple[torch.Tensor, ...],
     ) -> None:
-        """Backward hook: capture feature map gradients."""
+        """Backward hook: capture feature-map gradients."""
         gradients["value"] = grad_output[0].detach()
 
-    # Register hooks on the target convolutional layer
     fwd_hook = target_layer.register_forward_hook(save_activation)
     bwd_hook = target_layer.register_full_backward_hook(save_gradient)
 
     try:
-        # ─── Forward Pass (with gradient tracking) ────────────────
-        # Clone input to avoid mutating the original tensor.
-        # Enable gradient tracking for the backward pass.
+        # ─── Forward pass (with gradient tracking) ────────────────
         grad_input = input_tensor.detach().clone().requires_grad_(True)
         output = model(grad_input)
 
-        # ─── Backward Pass ────────────────────────────────────────
+        # ─── Backward pass ────────────────────────────────────────
         model.zero_grad()
         output.backward()
 
-        # ─── Grad-CAM Computation ─────────────────────────────────
-        grads = gradients["value"]  # [1, C, H, W] = [1, 256, 8, 4]
-        acts = activations["value"]  # [1, C, H, W] = [1, 256, 8, 4]
+        # ─── Grad-CAM computation ─────────────────────────────────
+        grads = gradients["value"]  # [1, C, H, W]  (H×W = 16×8 for the LCNN)
+        acts = activations["value"]  # [1, C, H, W]
 
-        # Channel-wise importance weights: mean gradient per channel
-        # High mean gradient → this channel strongly influences the output
+        # Channel-wise importance: mean gradient per channel.
         weights = grads.mean(dim=[2, 3], keepdim=True)  # [1, C, 1, 1]
 
-        # Weighted combination of activation maps
+        # Weighted combination of activation maps → ReLU (keep positive drivers).
         cam = (weights * acts).sum(dim=1, keepdim=True)  # [1, 1, H, W]
-
-        # ReLU: only keep positive contributions
-        # (we want regions that INCREASE the synthetic score)
         cam = F.relu(cam)
 
-        # Normalize to [0.0, 1.0] range
+        # Normalize to [0, 1].
         cam_min = cam.min()
         cam_max = cam.max()
         if (cam_max - cam_min) > 1e-8:
@@ -654,42 +553,50 @@ def conditional_gradcam(
         else:
             cam = torch.zeros_like(cam)
 
-        # ─── Heatmap Rendering ────────────────────────────────────
-        # Convert to numpy and resize to spectrogram dimensions
-        cam_np = cam.squeeze().cpu().numpy()  # [H, W] = [8, 4]
+        # ─── Heatmap rendering ────────────────────────────────────
+        cam_np = cam.squeeze().cpu().numpy()  # [H, W]
 
-        # Resize to match input spectrogram: [64, 32] (freq × time)
+        # Resize to the spectrogram grid [64, 32] (freq × time).
         cam_pil = Image.fromarray((cam_np * 255).astype(np.uint8))
         cam_resized = np.array(
-            cam_pil.resize(
-                (32, 64),  # (width, height) in PIL convention
-                Image.BILINEAR,
-            )
+            cam_pil.resize((32, 64), Image.BILINEAR)  # (width, height) in PIL
         )
 
-        # Apply JET colormap for intuitive red-hot visualization
         colormap = cm.jet
-        heatmap_rgba = colormap(cam_resized / 255.0)  # [64, 32, 4] RGBA
+        heatmap_rgba = colormap(cam_resized / 255.0)  # [64, 32, 4]
         heatmap_rgb = (heatmap_rgba[:, :, :3] * 255).astype(np.uint8)
 
-        # Encode as base64 PNG for WebSocket transmission
         img = Image.fromarray(heatmap_rgb)
         buffer = io.BytesIO()
         img.save(buffer, format="PNG", optimize=True)
         buffer.seek(0)
-        base64_str = base64.b64encode(buffer.getvalue()).decode("utf-8")
-
-        return base64_str
+        return base64.b64encode(buffer.getvalue()).decode("utf-8")
 
     except Exception:
-        # If Grad-CAM fails (e.g., device incompatibility on MPS),
-        # return None rather than crashing the inference pipeline.
-        # The verdict is still valid — explainability is best-effort.
+        # Explainability is best-effort: a failed heatmap must never take down
+        # inference, so we still swallow the exception and return None.
+        #
+        # BUT it must not be swallowed SILENTLY. This bare `except` previously
+        # hid a real `NameError` — a refactor dropped `from PIL import Image`,
+        # so Grad-CAM returned None on every single frame and looked exactly
+        # like "no threat detected". It was only caught because a unit test
+        # asserted a heatmap WAS produced above the threshold; in production it
+        # would have degraded silently and indefinitely.
+        #
+        # Same failure mode as DECISION.md D5.4: a silent wrong answer is worse
+        # than a crash, because nothing prompts anyone to look. Logging with
+        # exc_info keeps the safety of never crashing while making the failure
+        # discoverable.
+        logger.warning(
+            "Grad-CAM generation failed; returning no heatmap. Inference is "
+            "unaffected, but explainability is degraded until this is fixed.",
+            exc_info=True,
+        )
         return None
 
     finally:
-        # ─── Hook Cleanup ─────────────────────────────────────────
-        # ALWAYS remove hooks to prevent memory leaks and interference
-        # with subsequent forward passes.
+        # ─── Hook cleanup — always, even on exception ─────────────
         fwd_hook.remove()
         bwd_hook.remove()
+
+
