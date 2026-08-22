@@ -5,7 +5,14 @@
 [![CI](https://github.com/hitanshu04/detect-synth/actions/workflows/deploy.yml/badge.svg)](https://github.com/hitanshu04/detect-synth/actions/workflows/deploy.yml)
 ![Python](https://img.shields.io/badge/python-3.9%20%7C%203.10-blue)
 ![PyTorch](https://img.shields.io/badge/PyTorch-2.2-ee4c2c)
-![Tests](https://img.shields.io/badge/tests-151%20across%2017%20suites-brightgreen)
+![Tests](https://img.shields.io/badge/tests-156%20across%2017%20suites-brightgreen)
+
+### ▶ [Try it live](https://detect-synth.vercel.app)
+
+**[detect-synth.vercel.app](https://detect-synth.vercel.app)** — upload an audio file, or click *Start monitoring* to stream your microphone.
+API: **[detect-synth.onrender.com](https://detect-synth.onrender.com/health)** · Interactive docs: **[/docs](https://detect-synth.onrender.com/docs)**
+
+> The API runs on a free tier that sleeps after 15 minutes idle — **the first request may take ~50 s** while it wakes. Everything after that is fast. Try a clip of at least ~20 seconds: verdicts are held until 30 speech chunks have accumulated, so very short clips return `INSUFFICIENT_EVIDENCE` by design (see [Limitations](#limitations)).
 
 <!-- SCREENSHOT 1 — hero -->
 ![Detect-Synth console flagging a synthetic caller](docs/media/01-console-flagged.png)
@@ -178,6 +185,21 @@ Every setting is environment-overridable — see `.env.example`.
 
 ---
 
+## Deployment
+
+| | | |
+|---|---|---|
+| **Console** | Vercel | [detect-synth.vercel.app](https://detect-synth.vercel.app) |
+| **API** | Render (Docker, free CPU) | [detect-synth.onrender.com](https://detect-synth.onrender.com/health) |
+
+Both deploy from `main` on push. The API image bakes in **the two fusion checkpoints and the Silero VAD cache** — neither is fetched at runtime, because the checkpoints arrive via a bind mount that only exists under local `docker compose`, and the VAD download is a network call at every cold start. On a constrained free tier that download outlived the platform's own port-scan timeout and failed the deploy outright; caching it at build time made cold start sub-second (`DECISION.md` D8.9).
+
+`next.config.ts` emits Next's `standalone` output **only** when `DOCKER_BUILD` is set. Vercel does that packaging itself and needs the ordinary output shape — with `standalone` forced on, its build hook fails on a missing file-trace manifest after everything else has already compiled cleanly.
+
+The API's CORS allowlist is an env var, so the deployed console's origin is configuration and not a code change. It defaults to localhost only.
+
+---
+
 ## Explainability
 
 When a call is flagged, Grad-CAM attributes the verdict to its most incriminating speech chunks and returns them **with timestamps**, so the evidence is anchored in the call rather than floating.
@@ -198,7 +220,7 @@ Grad-CAM is tied to the **call verdict**, not a per-chunk score threshold. Measu
 for t in tests/test_*.py; do python "$t"; done
 ```
 
-**151 tests across 17 suites**, dataset-free by design (synthetic signals, temp files) so CI runs every one without ASVspoof present. CI executes them on **Python 3.9 and 3.10** — the version development runs on and the version the container ships — so local/container skew is proven rather than assumed.
+**156 tests across 17 suites**, dataset-free by design (synthetic signals, temp files) so CI runs every one without ASVspoof present. CI executes them on **Python 3.9 and 3.10** — the version development runs on and the version the container ships — so local/container skew is proven rather than assumed.
 
 Coverage includes train/serve preprocessing parity, feature-config fingerprinting, checkpoint compatibility, batch-vs-streaming verdict equivalence, concurrency, and the boundary limits.
 

@@ -62,6 +62,65 @@
   infrastructure for a fictional actor.
 - **Consequences.** One new stdlib dependency (none), and a queryable history.
 
+### D8.9 ✅ A container is not deployable until it carries its own dependencies
+
+- **Context.** The backend ran correctly under `docker compose` for months and
+  failed three times in a row on a real host. Each failure was the same shape:
+  something the image did not contain, supplied locally by a mechanism that
+  does not exist off a developer's machine.
+
+- **Failure 1 — the weights were never in the image.** `docker-compose.yml`
+  mounts `weights/` as a read-only volume. A bind mount is a property of the
+  developer's filesystem, not of the image, so on Render the fusion members
+  were simply absent: `FileNotFoundError: ... has no feature sidecar`. The
+  D5.4 guard did exactly its job — refused to load rather than guess a feature
+  contract — and the server fell back to single-model with **randomly
+  initialised weights**. It reported healthy. It answered every request. It was
+  scoring with an untrained network, and only the log line
+  `Scoring: single-model` distinguished it from the real system.
+  **Fix:** `COPY` the two fusion checkpoints and their sidecars into the image.
+
+- **Failure 2 — the VAD was fetched at every cold start.** `load_vad_model()`
+  calls `torch.hub.load(..., force_reload=False)`, which downloads a GitHub
+  zipball when the cache is cold. Locally: 18 s. On the free tier that
+  download had not completed **13 minutes** later, and the platform killed the
+  deploy for never opening a port — `no open ports detected`. The process was
+  alive the whole time, just blocked on the network, and no timeout bounded it.
+  **Fix:** populate the hub cache in a build-time `RUN`. `force_reload=False`
+  means the runtime call is unchanged; it now always hits a warm cache. Cold
+  start went from 13 min-and-killed to **under one second**.
+
+- **Failure 3 — `output: "standalone"` broke Vercel.** It is required by
+  `frontend/Dockerfile`, whose runner stage copies `.next/standalone` and runs
+  `server.js`. But Vercel performs that packaging itself and reads
+  `.next/next-server.js.nft.json`, which standalone mode never emits — so the
+  build failed with `ENOENT` *after* compiling, typechecking and generating
+  every page successfully. A green-looking log with a red exit.
+  **Fix:** `output: process.env.DOCKER_BUILD ? "standalone" : undefined`, with
+  `DOCKER_BUILD=1` set only in the Dockerfile. Verified both shapes locally
+  before pushing.
+
+- **The through-line.** Every one of these passed 17/17 suites and a clean
+  local `docker compose up`. None was catchable by any test in this repo,
+  because all three are about what the image *contains* and what the host
+  *provides* — not about what the code *does*. Local success proves the code;
+  it does not prove the artifact.
+
+- **What made this cheap to debug.** A `docker build` + `docker run` +
+  `/health` + one real inference, run locally against the image itself rather
+  than against the dev server, reproduced failures 1 and 3 in seconds and
+  caught a fourth before it ever shipped: an early version of the fix set
+  `ENV HOME=/tmp` for matplotlib's font cache, which silently broke
+  `import numpy` — pip's `--user` site-packages path is recomputed from
+  `$HOME`, so redirecting it pointed Python at an empty `/tmp/.local`.
+  `MPLCONFIGDIR` is the mechanism matplotlib actually provides; `HOME` was
+  never the right lever.
+
+- **Consequences.** The image is self-contained: no bind mount, no runtime
+  download. Cold start is sub-second. Deployed verification is byte-identical
+  to local — `de374af350df`, `EMERGENCY 0.780473` against local's `0.780472`,
+  a 6th-decimal difference that is CPU floating-point rounding, not drift.
+
 ### D8.6 ✅ Fail closed, but say what you saw — and store what you said
 
 - **Found by** the D8.5 history panel, within a minute of it existing. It is
