@@ -54,6 +54,19 @@ RUN chown -R detectsynth:detectsynth /app
 
 USER detectsynth
 
+# Cache Silero VAD in the image at build time, not fetched at container
+# startup. load_vad_model() calls torch.hub.load(..., force_reload=False),
+# which downloads a GitHub zipball on first run and then reuses whatever it
+# finds in $HOME/.cache/torch/hub — this RUN populates that cache during the
+# build (network is fine here; build machines are not egress-constrained the
+# way some free-tier PaaS containers are), so nothing downloads at runtime.
+# Measured: 18s locally, but on one platform's free tier this same download
+# never completed within that platform's own port-scan timeout — the process
+# was alive, just still waiting on the network, and got killed for never
+# opening a port. No code change: force_reload=False means this is the exact
+# same call load_vad_model() already makes; it now always finds a hit.
+RUN python -c "import torch; torch.hub.load(repo_or_dir='snakers4/silero-vad', model='silero_vad', trust_repo=True)"
+
 # Expose FastAPI WebSocket port
 EXPOSE 8000
 
