@@ -41,56 +41,99 @@ config.py  ──┬──►  features.py   (spectral extraction params)
 
 ```
 python -m backend.main
-  └─ __main__ block (main.py:1061)
-       ├─ lsof/kill any zombie process on :8000        (main.py:1066)
-       └─ uvicorn.run("backend.main:app", …)           (main.py:1084)
-            └─ FastAPI app created (main.py:635) with lifespan=lifespan
-                 └─ lifespan() startup (main.py:584)
-                      ├─ Config()                        → resolve_device() → cpu/mps/cuda
-                      ├─ load_model(config)              (main.py:524)
-                      │     ├─ DetectSynthNet(config)
-                      │     ├─ torch.load(weights/detect_synth.pth) if present, strict=False
-                      │     └─ .to(device).eval()        [runs FP32 by design]
-                      ├─ TelephonyFeatureFusionEngine(config).to(device).eval()
-                      ├─ load_vad_model()                (main.py:491)
+  └─ __main__ block (main.py:2248)
+       ├─ lsof/kill any zombie process on :PORT         (main.py:2260)
+       └─ uvicorn.run("backend.main:app", …)            (main.py:2274)
+            └─ FastAPI app created (main.py:1268) with lifespan=lifespan
+                 └─ lifespan() startup (main.py:1111)
+                      ├─ Config.from_env()               → env/.env override defaults (D1.2)
+                      ├─ load_vad_model()                (main.py:916)
                       │     └─ torch.hub silero-vad, else None → energy fallback
+                      │        [cached into the image at build time — D8.9]
+                      ├─ if FUSION_ENABLED: FusionEngine(...)   (main.py:1153)
+                      │     ├─ one FusionMember per checkpoint, each with its
+                      │     │  own Config + sidecar-verified strict load (D5.4)
+                      │     ├─ verdict ladder swapped to the FUSED scale (D7.8)
+                      │     └─ SAMPLE_RATE raised to the ensemble's wire rate
+                      │        so /config stays consistent by construction
+                      ├─ model / feature_engine ← the wire-rate fusion member,
+                      │     REUSED not reloaded (a fresh build matches no
+                      │     checkpoint on disk); exists so Grad-CAM has one
+                      │     concrete model to attribute to
+                      ├─ load_model(config)              (main.py:1003)
+                      │     └─ single-model path only, when fusion is off
+                      ├─ CallHistory(config.DB_PATH)     (storage.py — D8.4)
+                      │     └─ SQLite schema + indexes; disabled if DB_PATH empty,
+                      │        and degrades rather than raising
                       └─ _server_state = ServerState(…)  [global singleton]
 ```
 
+**Fusion failure is non-fatal.** If a member checkpoint or its sidecar is
+missing, the `except` at main.py:1193 logs loudly and falls back to
+single-model serving — a working detector at lower accuracy beats a server
+that refuses to start. `/health` reports `scoring.mode` so the degradation is
+visible rather than silent. D8.9 is the case where that mattered: on a host
+without the `weights/` bind mount, this path served **randomly initialised
+weights** while reporting healthy.
+
 After startup, `_server_state` is a **read-only singleton** shared across all
-connections. Per-connection mutable state lives in `SessionState` (main.py:135).
+connections. Per-connection mutable state lives in `SessionState`
+(main.py:167).
 
 ---
 
 ## 3. Request path A — live WebSocket (the "firewall")
 
-**Endpoint:** `@app.websocket("/ws/v1/firewall")` → `firewall_websocket()` (main.py:918)
+**Endpoint:** `@app.websocket("/ws/v1/firewall")` → `firewall_websocket()` (main.py:2080)
+
+Wire format is **not fixed** — it follows the scoring engine. Single-model:
+8 kHz / 4000 samples. Fused: the ensemble's required rate, currently 16 kHz /
+8000 samples. The browser reads `sample_rate` from `/config` rather than
+assuming (D6.5), so the two cannot drift apart.
 
 ```
-Browser mic ─(int16 PCM, 8kHz, 500ms frames)─► WS
-  firewall_websocket()                         (main.py:918)
+Browser mic ─(int16 PCM, SAMPLE_RATE, 500ms frames)─► WS
+  firewall_websocket()                         (main.py:2080)
    ├─ capacity check (MAX_CONNECTIONS)
    ├─ accept(); session = SessionState()
    └─ loop:
         ├─ receive_bytes()  (idle-timeout guarded)
         ├─ max-session-duration check
-        ├─ validate_frame()                     (main.py:255)  size/parity checks
+        ├─ validate_frame()                     size/parity vs EXPECTED_FRAME_BYTES
         └─ await asyncio.to_thread(process_chunk_sync, …)   ← blocking ML off event loop
-             └─ process_chunk_sync()            (main.py:258)
+             └─ process_chunk_sync()            (main.py:587)
                   1. np.frombuffer → torch → /32768         (int16 → [-1,1])
-                  2. fit_length() to CHUNK_SAMPLES (4000)    (deterministic grid for VAD)
-                  3. VAD on RAW audio: silero (mean prob over 256-sample windows) or energy_vad_fallback()
-                     └─ is_speech = speech_prob >= config.VAD_THRESHOLD   ✅ config SSOT (D1.2)
-                  4. if is_speech: ✅ preprocess_chunk() — the SHARED canonical chain (backend/audio.py)
-                  5. feature_engine(audio) → [2,64,32] → unsqueeze → [1,2,64,32]
-                  6. model(features) → raw_score              (torch.no_grad)
-                  7. score_window.append(raw_score)
-                  8. if raw_score ≥ config.GRADCAM_THRESHOLD: conditional_gradcam()  [backward pass]
-                  9. consecutive_threats bookkeeping (raw ≥ config.THREAT_INCREMENT_THRESHOLD)  ✅ D1.2
-                 10. smoothed = median(score_window)
-                 11. classify_verdict(raw, smoothed, consec, config)   ✅ reads config thresholds (D1.2)
-                 12. build JSON response dict
+                  2. fit_length() to CHUNK_SAMPLES           (deterministic grid for VAD)
+                  3. VAD on RAW audio: silero or energy_vad_fallback()
+                     └─ is_speech = speech_prob >= config.VAD_THRESHOLD   (D1.2)
+                  4. if is_speech: preprocess_chunk() — SHARED chain (backend/audio.py)
+                  5. SCORE:
+                       fused    → fusion.score(audio)   z-normalised sum of members
+                       single   → feature_engine → model(features)   (torch.no_grad)
+                  6. session.observe_speech_score(raw, config)        (main.py:282)
+                       └─ call_score_sum / call_speech_chunks / peak / strong(>0.5)
+                          / call_window — the CALL-level evidence (D7.9)
+                  7. consecutive_threats + longest_threat_run bookkeeping   (D8.6)
+                  8. smoothed = median(score_window)
+                  9. classify_verdict(raw, smoothed, consec, config)   per-chunk view
+                 10. classify_call_verdict(call_mean, session, config) (main.py:370)
+                       ├─ below CALL_MIN_SPEECH_CHUNKS → INSUFFICIENT_EVIDENCE,
+                       │  written to session.shown_tier so the audit trail
+                       │  records what was actually shown (D7.19 + D8.6)
+                       └─ else: tier ladder + escalation hysteresis, asymmetric
+                          (de-escalate freely, escalate only after N consecutive)
+                 11. gradcam_for_call(...) — renders ONLY when the CALL verdict is
+                     not GENUINE/INSUFFICIENT_EVIDENCE (D7.18/D7.23). It is NOT
+                     gated on a per-chunk score threshold; that gate fired on real
+                     humans and never on flagged calls — explanation and decision
+                     were anti-correlated.
+                 12. build JSON response dict (same call_evidence contract as the
+                     file path — 13 keys, no asymmetry — D8.6)
         └─ websocket.send_json(response)
+
+  on disconnect (finally):
+   └─ history.record_call(...)  ONE transaction, at teardown        (D8.4)
+        └─ writing per chunk would put disk I/O inside the 500 ms budget
 ```
 
 **Key concurrency fact:** the event loop never blocks on PyTorch — every
@@ -98,27 +141,55 @@ Browser mic ─(int16 PCM, 8kHz, 500ms frames)─► WS
 inference can't stall other connections. (Interview-relevant: this is *the*
 reason the server can claim real-time behavior under concurrency.)
 
+**Why a verdict is about the CALL, not the chunk.** Genuine callers average
+0.113–0.169 over a call but spike to 0.774. A spike-driven ladder fired
+EMERGENCY on real humans. Every accuracy figure in this project aggregates a
+whole utterance by mean; the product now does the same (D7.9).
+
 ---
 
 ## 4. Request path B — file upload
 
-**Endpoint:** `@app.post("/api/v1/analyze")` → `analyze_file()` (main.py:870)
+**Endpoint:** `@app.post("/api/v1/analyze")` → `analyze_file()`
 
 ```
 POST multipart file
-  analyze_file()                                (main.py:870)   [needs python-multipart — D0.3]
+  analyze_file()                                [needs python-multipart — D0.3]
+   ├─ require_api_key() / enforce_rate_limit()   off by default (D8.3)
    ├─ extension allow-list (.wav/.mp3/.flac/.ogg/.m4a)
-   ├─ read bytes; size floor check
+   ├─ STREAMING read in 1 MB pieces, aborting past MAX_UPLOAD_BYTES → 413
+   │    (it used to `await file.read()` the whole body with a size FLOOR and
+   │     no ceiling — one request could exhaust the container — D8.2)
    └─ await asyncio.to_thread(analyze_audio_file_sync, …)
-        └─ analyze_audio_file_sync()            (main.py:652)
-             1. torchaudio.load(bytes) → mono → resample to 8kHz
-             2. ✅ chunk FIRST into 500ms slices, THEN preprocess_chunk() per chunk
-                (per-chunk rms = skew-parity with live; whole-file norm would differ)
-             3. per chunk: feature_engine → model → raw_score → classify_verdict
-                (threat-increment + verdict thresholds read from config — D1.2)
-             4. aggregate: median/avg/max; Grad-CAM on highest chunk
-             5. return aggregated JSON
+        └─ analyze_audio_file_sync()            (main.py:1655)
+             1. decode_audio_bytes()             (main.py:1592)
+                  cascade: soundfile buffer → temp file → ffmpeg/afconvert
+                  (libsndfile aborts on damaged trailing MP3 frames and cannot
+                   open AAC at all; every demo .mp3/.m4a used to 500 — D7.17)
+                  failure → AudioDecodeError → HTTP 415, never a 500
+             2. mono → resample to config.SAMPLE_RATE (follows fusion, as above)
+             3. chunk FIRST into 500ms slices, THEN preprocess_chunk() per chunk
+                (per-chunk rms = skew-parity with live; whole-file norm differs)
+             4. per chunk: VAD gate → fusion.score / model → raw_score
+                → session_for_file.observe_speech_score(...)
+                  ── the SAME accumulator object the live path uses
+             5. classify_call_verdict(call_mean, session_for_file, config)
+                  ── the SAME function, so the two paths cannot disagree
+                     by construction (D7.10)
+             6. gradcam_for_call(...) — same verdict-tied rule as live (D7.23)
+             7. history.record_call(source="file", ...)                  (D8.4)
+             8. return aggregated JSON — call_evidence carries the SAME 13 keys
+                as the live path, including provisional_score / peak_score /
+                strong_chunks / strong_fraction, which it silently omitted
+                until D8.6 (the console hardcoded zeros for uploads as a result)
 ```
+
+> **Path parity is about the CONTRACT, not just the verdict.** The two paths
+> diverged three independent ways in D7.10, again for Grad-CAM alone in D7.23,
+> and again on five `call_evidence` keys in D8.6. `scripts/behaviour_baseline.py`
+> now compares upload-vs-stream **in the same run** — it previously compared each
+> path only against its own history, so both could agree with their past while
+> disagreeing with each other.
 
 > ✅ **Preprocessing skew RESOLVED (Phase 1A, D1.1).** All three paths now end on
 > the identical shared tail `backend.audio.preprocess_chunk → features`:
@@ -315,19 +386,54 @@ invalidates a checkpoint and never raises a spurious mismatch alarm.
 ```
 page.tsx  ──uses──►  useDetectSynthStream.ts (hook)
   start():
-   ├─ getUserMedia({sampleRate:8000, mono, EC/NS/AGC on})
-   ├─ AudioContext(8000) → MediaStreamSource → AnalyserNode (waveform viz)
-   ├─ ScriptProcessorNode(4096)                         🔧 deprecated; AudioWorklet is modern
-   ├─ WebSocket(BACKEND_WS_URL)                          ✅ NEXT_PUBLIC_WS_URL, localhost fallback (D1.2)
+   ├─ GET /config first — sample_rate is READ, never assumed (D6.5), because
+   │    fusion raises the wire rate and a hardcoded 8000 would send the 16 kHz
+   │    member half the audio it was trained on, silently
+   ├─ getUserMedia({mono, EC/NS/AGC on})
+   ├─ AudioContext → MediaStreamSource → AnalyserNode (waveform viz)
+   ├─ ScriptProcessorNode(4096)                    🔧 deprecated; AudioWorklet is modern
+   ├─ WebSocket(NEXT_PUBLIC_WS_URL)                 build-time inlined (D8.1 defect 7)
    └─ onaudioprocess:
-        accumulate hw-rate samples → linear-resample to 8kHz (4000/chunk)
+        accumulate hw-rate samples → linear-resample to config rate
         → client silence gate (rms<0.002) → float32→int16 → ws.send(buffer)
+        → also retained into sessionPeaks / recorded frames so the finished
+          call can be played back and seeked in the console
   onmessage: parse JSON verdict → push TimelineEvent → update UI
 ```
 
-File path: `page.tsx` `fetch(\`${API_BASE_URL}/api/v1/analyze\`)` ✅ from
-`NEXT_PUBLIC_API_URL` with localhost fallback (D1.2). See `.env.example` and
-`frontend/.env.local.example`.
+**The console renders ONE source at a time.** `source: "live" | "file" | "idle"`
+is rendered, never inferred: a live stream wins while connected, otherwise the
+most recent file analysis drives every tile, the gauge and the timeline. Before
+D7.21 all of those read `latestResponse`, which only the WebSocket ever set — so
+a correct upload verdict sat surrounded by `THREAT SCORE 0.0000`, a dead gauge
+and "No Speech Detected Yet". The view model also owns `provisional`,
+`strongFraction`, `pendingTier` and the escalation counters, because reading
+them off the live response regardless of focus let a file view inherit a stale
+countdown from a call that had already ended (D8.6).
+
+**Two things the UI must never do**, both learned by doing them:
+- **Never re-decide a verdict client-side.** `verdict = isSpeech ? server : "GENUINE"`
+  overrode the server on every silent chunk; two sessions ended on silence and
+  displayed GENUINE while the server had held EMERGENCY for 12 chunks (D7.12).
+- **Never render "not measured yet" as 0.00.** A meter reading zero asserts
+  "no threat". Below the evidence minimum the gauge shows the *provisional*
+  score, dimmed and labelled, with the chunk count and what is still required
+  (D7.16 / D7.19 / D8.7).
+
+**Grad-CAM** renders as the model's true **32×15 grid** of discrete cells, not
+an upscaled image — an earlier version bilinear-stretched 480 values across
+~3.8 M pixels and used a rainbow colormap for a magnitude scale, implying a
+precision the model does not have (D7.20).
+
+**Call history** (`CallHistoryPanel`) reads `GET /api/v1/calls` and, on expand,
+`/calls/{id}` — drawing the stored per-chunk scores as a trajectory with the
+evidence regions marked. That view is what justifies storing them: a mean says
+the verdict, the trajectory says *when the call turned* (D8.5).
+
+File path: `page.tsx` `fetch(\`${API_BASE_URL}/api/v1/analyze\`)` from
+`NEXT_PUBLIC_API_URL`. Both `NEXT_PUBLIC_*` vars are inlined at **build** time,
+so they are Vercel project settings / Docker build args — never runtime env.
+See `.env.example` and `frontend/.env.local.example`.
 
 ---
 
@@ -336,7 +442,36 @@ File path: `page.tsx` `fetch(\`${API_BASE_URL}/api/v1/analyze\`)` ✅ from
 > What AI touched, when, and why. Keeps provenance explicit so you always know
 > which lines are yours vs generated. "Session" = current working session.
 
-### This session
+### Session — 2026-08-22/23 · Phase 3: console history, path parity, deploy
+
+| File | Change | Decision |
+|---|---|---|
+| `backend/storage.py` | **New.** `CallHistory` — SQLite audit trail. 3 tables, cascading FKs, 2 indexes. Commits once at call end, never per chunk (500 ms budget). Every method degrades rather than raising. | D8.4 |
+| `backend/main.py` | `GET /api/v1/calls` + `/calls/{id}`; `record_call` on both paths | D8.4 |
+| `frontend/app/page.tsx` | **`CallHistoryPanel`** — reads the audit trail, draws the stored per-chunk scores as a trajectory with evidence marked. An audit trail nobody can open is indistinguishable from none. | D8.5 |
+| `backend/main.py` | **Fix:** `shown_tier` was assigned only inside the ladder, *below* the evidence-minimum early return — so calls that never met the minimum sent `INSUFFICIENT_EVIDENCE` on every chunk and then **stored `GENUINE`**. Rank lookup made tolerant of the off-ladder value. | D8.6 |
+| `backend/main.py` | **Fix:** five-key `call_evidence` asymmetry between the paths (`provisional_score`, `peak_score`, `strong_chunks`, `strong_fraction` live-only; `longest_threat_run` file-only). Every value already existed on both — just not serialised. | D8.6 |
+| `scripts/behaviour_baseline.py` | **Fix:** compared each path only against its own history, never upload-vs-stream in the same run. Now reports cross-path parity, measured against divergences the baseline already accepted (one diverges *by design* — hysteresis vs whole-call view). | D8.6 |
+| `tests/test_path_parity.py` | +5 assertions. Two fail against the pre-fix source with the exact diagnosis. Also made the preset-dependent test SKIP rather than FAIL when `backend/presets/` is absent — it is excluded from the public repo, and the suite is documented as dataset-free. | D8.6 |
+| `frontend/app/page.tsx` | **Fix:** the capture row is mic-diagnostics wording, and on a file it inverted the meaning — a correctly-cleared human read *"very weak signal"* when `strong 0%` is exactly what genuine speech looks like. Colour was inverted too (`peak ≥ 0.7 → green`, so a *more* incriminating file looked *safer*). | D8.7 |
+| `frontend/app/page.tsx` | Upload dropzone collapses once a result exists — 200 px of dead space was pushing the verdict below the fold | D8.7 |
+| `frontend/next.config.ts` | `devIndicators: false` (dev overlay sat in every screenshot); `output: "standalone"` made conditional on `DOCKER_BUILD` — it broke Vercel's build pipeline | D8.7, D8.9 |
+| `backend/Dockerfile` | **Fix:** `COPY` the fusion checkpoints + sidecars into the image (compose supplied them via a bind mount that does not exist off a dev machine — on a real host this served **randomly initialised weights while reporting healthy**). Pre-cache Silero VAD at build time (runtime download outlived the host's port-scan timeout and killed the deploy). `MPLCONFIGDIR`, *not* `HOME` — redirecting `HOME` broke `import numpy`. | D8.9 |
+| `.gitignore` | Un-ignore the two production checkpoints (3.2 MB — a clone could not start without them); exclude `demo_recordings/`, `backend/presets/`, `results/*.npz`, the corrupt PPTX | D8.8 |
+| `.github/workflows/deploy.yml` | Node 18 → 20; Next 16 requires ≥20.9 and the frontend job would have failed on the first push | D8.8 |
+| `README.md` | 4 screenshots; live demo links; deployment section; test count 151 → 156 | D8.8, D8.9 |
+| `docs/ROADMAP.md` | **New.** Parks reverb / GSM / bootstrap-CI / Grad-CAM aggregation with invariants, rollback, and an explicit *not doing* table | — |
+| **Deployed** | Console → Vercel, API → Render (Docker, free CPU). Verified from outside: `de374af350df`, `EMERGENCY 0.780473` vs local `0.780472` (CPU float rounding, not drift). | D8.9 |
+
+**The through-line of this session's four production defects:** every one passed
+17/17 suites and a clean local `docker compose up`. Three were about what the
+*image contains* versus what the *host provides*; one was about what the *stored
+record* says versus what the *wire* said. None was reachable by a test in this
+repo. Local success proves the code, not the artifact.
+
+---
+
+### Earlier session
 | File | Change | Phase | Decision |
 |---|---|---|---|
 | `requirements.txt` | Pinned full stack; `numpy==1.26.4`; added `python-multipart`, `python-dotenv`; fixed Python-version note | 0 | D0.1–D0.3, D0.6 |

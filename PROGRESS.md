@@ -493,7 +493,7 @@ the most recent change and the largest measured information loss found so far.
 | 5 | ~~**Half the discriminative signal is above the 4 kHz ceiling.**~~ At 16 kHz, 51.2% of Fisher energy lies in 4–8 kHz — *accurate, but not the cause*. `d62` ran the fair test (16 kHz **+ 128 mel bins + 2.4× params**) and **falsified it**: dev 1.92% (best ever), eval 24.90% → **29.93%**. Bandwidth is not the binding constraint; generalization across attack types is. | D7.1 | **Closed as a defect, retained as a lesson** |
 | 5b | **Only 6 training attacks vs 13 unseen eval attacks.** This is the real ceiling, and no lever in this repo removes it — augmentation and objective changes reduce *reliance* on the 6, but cannot show the model an unseen artifact. | D7.1, D7.3 | Open; fixable only with more data or a self-supervised frontend |
 | 6 | **Demo domain shift.** A demo played through a phone speaker into a laptop mic passes through room reverb and device responses the model has never seen. The 17 GB PA replay set on disk is the closest available match. | — | Open, highest demo risk |
-| 7 | **Nothing since `e6ee177` is committed.** Phases 1B–5 exist only in the working tree. | `git log` | Open |
+| 7 | ~~**Nothing since `e6ee177` is committed.**~~ | `git log` | **Closed 2026-08-23.** Public at `github.com/hitanshu04/detect-synth`, CI green on a 3.9/3.10 matrix. Deployed: console on Vercel, API on Render. Verified from outside the machine — `de374af350df`, `EMERGENCY 0.780473` vs local `0.780472` (CPU float rounding). `demo_recordings/`, `backend/presets/` and `results/*.npz` are deliberately excluded (privacy / corpus licence / size); the two production checkpoints are **included**, because a clone cannot start without them. |
 | 8 | ~~`conditional_gradcam` swallows exceptions silently~~ | D5.5 | **Fixed.** Still returns `None` (inference must never crash over a heatmap) but logs with `exc_info=True`. `model.py` gained a logger. |
 | 9 | ~~Docs claim ~1.8M params, INT8, EfficientNet~~ | D5.2 | **Fixed.** README / MODEL_CARD / BENCHMARKS rewritten around measured numbers; deployment guide's deleted-checkpoint path corrected; remaining docs bannered. `ARCHITECTURE.md` still details the removed design (bannered, not rewritten). |
 | 10 | ~~Frontend Dockerfile copies a non-existent `public/`~~; ~~presets are synthetic tones~~ | D5.5, D5.6 | **Both fixed.** `frontend/public/` created. Presets regenerated from real ASVspoof speech: bonafide + three spoof clips spanning measured difficulty (A09 2.11% / A13 16.85% / A10 39.21%) so the demo shows the honest failure mode. Scores still to be measured against `d51`. |
@@ -762,14 +762,41 @@ It demonstrates the audit happened and that you'd rather be right than look good
 
 ## 10. What happens next
 
-1. ~~**Retrain with D5.1 active**~~ — **RUNNING NOW** (`d51`, see §0). When it
-   finishes: evaluate on the held-out split, compare per-attack against d42, and
-   record the verdict honestly *including if it fails to improve*. A 2.05×
-   information gain at layer 1 does not guarantee an EER gain — the model may
-   already have been extracting what it needed through the imbalance.
-2. **Calibrate the verdict thresholds** from the measured curve (§6.4).
-3. **Rolling 2–4 s context buffer** — closes the 5.7-point chunk gap, no architecture change.
-4. **Channel-robust augmentation using the 17 GB PA replay set** — the main demo risk.
-5. **Fix the LFCC axis incoherence** (defect 3) — needs a model-shape change.
-6. **16 kHz with ~128 mel bins** — only with the resolution increase.
-7. Commit; docs honesty pass; deployment; CI with an EER regression gate.
+**Done since this section was last written** (2026-08-23):
+
+- ~~Retrain with D5.1 active~~ — `d51` finished; superseded by the **d42+d62
+  equal-weight fusion** that now serves (20.26% eval EER vs 24.90% for d42
+  alone, +4.64 points, 95% paired-bootstrap CI [4.26, 4.99]).
+- ~~Calibrate the verdict thresholds~~ — done, and the ladder is now swapped to
+  the **fused scale** at the point fusion is switched on, so a threshold can
+  never be paired with the wrong score distribution (D7.8).
+- ~~Commit; deployment~~ — public, deployed, CI green (defect 7 above).
+- **Not** an EER regression gate in CI: it needs the 7.4 GB licensed corpus,
+  which CI cannot have. Stated in the workflow file so a green run is not
+  over-read.
+
+**Open, in the order they are worth doing** — the four measurement items are
+specified in full in `docs/ROADMAP.md` (evidence, exact files, expected result,
+what failure looks like, rollback):
+
+1. **Reverb augmentation** — `AUG_REVERB_PROB` is implemented, has 7 passing
+   tests, and has never been switched on. Real humans recorded in a room read
+   0.3651 and 0.5412 (SYNTHETIC / EMERGENCY) — the model has never seen
+   reverberant *bonafide* speech. Costs sleep, not working time. Only item that
+   changes the weights.
+2. **Measure a genuinely lossy codec (GSM 06.10)** — the headline claim says
+   *"and lossy codec compression"*, but G.711 costs only 0.33 EER points versus
+   4.67 for the bandwidth cut. What is currently proven is **narrowband**
+   robustness; the compression half is untested because it was tested with
+   something that barely compresses.
+3. **Bootstrap CI on the telephony measurement** — the *secondary* fusion claim
+   carries an interval and the **headline** telephony claim does not. One hour.
+4. **Aggregate Grad-CAM across many clips** — the brief says the system works by
+   *"identifying neural vocoder artifacts"*. What exists is a discriminator plus
+   per-clip attribution; nothing yet shows the model attends to vocoder
+   artifacts specifically. The project's headline mechanism is currently a
+   framing, not a finding.
+5. **Rolling 2–4 s context buffer** — closes the 5.7-point chunk-vs-utterance gap, no architecture change.
+6. **Fix the LFCC axis incoherence** (defect 3) — needs a model-shape change.
+7. **Client-transform parity test** (defect 12) — the only part of the
+   train/serve chain still verified by hand rather than by a test.
