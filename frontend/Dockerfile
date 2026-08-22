@@ -24,6 +24,10 @@ ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
 
 # Disable telemetry during build
 ENV NEXT_TELEMETRY_DISABLED 1
+# Tells next.config.ts to emit the standalone server this Dockerfile's
+# runner stage depends on. Unset on Vercel, whose own build pipeline needs
+# the opposite (ordinary) output shape — see next.config.ts.
+ENV DOCKER_BUILD=1
 RUN npm run build
 
 # Stage 3: Production Runner
